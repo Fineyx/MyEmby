@@ -1,8 +1,8 @@
-# MyEmby TV · 0.4.3 开发版
+# MyEmby TV · 0.4.3 测试版
 
 用遥控器浏览 Emby 媒体库、选集和原画直放。默认从最清晰的片源开始播放（4K 优先）。支持外语自动选择中文字幕、实时网速显示、断点续播、自动连播、播放中选集、按剧集记忆播放偏好、网络异常自动重连与链接刷新、解码失败推荐兼容版本、按码率智能缓冲和播放诊断，并可通过电脑 Helper 在局域网缓存转发原画。
 
-**[已发布的 v0.4.2 APK](https://github.com/Fineyx/MyEmby/releases/download/v0.4.2/MyEmby-TV-0.4.2-debug.apk)** · [v0.4.2 发布说明](https://github.com/Fineyx/MyEmby/releases/tag/v0.4.2) · [使用指南](docs/guide.md)
+**[标准版 APK](https://github.com/Fineyx/MyEmby/releases/download/v0.4.3/MyEmby-TV-0.4.3-debug.apk)** · **[可共存预览版 APK](https://github.com/Fineyx/MyEmby/releases/download/v0.4.3/MyEmby-TV-0.4.3-preview.apk)** · [电脑 Helper 0.1.1](https://github.com/Fineyx/MyEmby/releases/download/v0.4.3/MyEmby-Helper-0.1.1.zip) · [发布说明](https://github.com/Fineyx/MyEmby/releases/tag/v0.4.3) · [使用指南](docs/guide.md)
 
 适用于 Android 6.0 及以上。需要自备可用的 Emby 账号和 HTTPS 服务器。当前为调试签名测试版。
 
@@ -31,7 +31,7 @@
 
 ## 安装与操作
 
-1. 将对应版本的 APK 复制到 U 盘，在电视或投影仪的文件管理器里打开安装包。上方 v0.4.2 下载链接不包含 0.4.3 的改动。
+1. 首次安装可选标准版。已安装旧版时推荐预览版，可保留原应用和登录状态，预览版需单独登录。将 APK 复制到 U 盘，在电视或投影仪的文件管理器里打开安装包。
 2. 打开 MyEmby，填写你的 Emby 服务器地址（完整 HTTPS 地址，例如 `https://media.example.com`），再输入账号和密码。
 3. 用方向键选中海报，按确认进入详情。在「版本」「音轨」「字幕」中选好播放选项，再按「播放」。
 

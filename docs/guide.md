@@ -1,15 +1,13 @@
 # MyEmby TV 使用指南
 
-[返回首页](../README.md) · [已发布的 v0.4.2 APK](https://github.com/Fineyx/MyEmby/releases/download/v0.4.2/MyEmby-TV-0.4.2-debug.apk)
-
-本指南适用于 0.4.3 开发版。使用 v0.4.2 时，请在详情页选择播放版本。
+[返回首页](../README.md) · [v0.4.3 发布说明](https://github.com/Fineyx/MyEmby/releases/tag/v0.4.3) · [电脑 Helper 0.1.1](https://github.com/Fineyx/MyEmby/releases/download/v0.4.3/MyEmby-Helper-0.1.1.zip)
 
 ## 安装与更新
 
 1. 确认设备系统为 Android 6.0 或更高版本，且允许安装第三方 APK。
-2. 选择与目标版本对应的 APK。0.4.3 可使用本地构建的 `MyEmby-TV-0.4.3-debug.apk`。[Releases](https://github.com/Fineyx/MyEmby/releases) 页面上的 Source code 压缩包用于开发。
+2. 首次安装可下载 [v0.4.3 标准版 APK](https://github.com/Fineyx/MyEmby/releases/download/v0.4.3/MyEmby-TV-0.4.3-debug.apk)。已安装旧版时，推荐下载 [v0.4.3 可共存预览版 APK](https://github.com/Fineyx/MyEmby/releases/download/v0.4.3/MyEmby-TV-0.4.3-preview.apk)。
 3. 将 APK 复制到 U 盘并接入设备。通过设备支持的文件管理器打开 APK，按系统提示安装。不同固件的入口可能不同。
-4. 已安装旧版时，推荐使用 `MyEmby-TV-0.4.3-preview.apk`。它显示为「MyEmby 预览」，与原应用共存，需单独登录。普通调试包需要签名一致才能覆盖安装。卸载旧版会清除其本机登录状态。
+4. 预览版显示为「MyEmby 预览」，与原应用共存，需单独登录。标准版需要签名一致才能覆盖安装。卸载旧版会清除其本机登录状态。
 
 ## 登录和退出
 
