@@ -35,9 +35,12 @@ data class Entry(val raw: JSONObject) {
     val playable = type == "Movie" || type == "Episode" || type == "Video"
 }
 
-data class Source(val raw: JSONObject, val item: Entry, val playId: String) {
+data class Source(val raw: JSONObject, val item: Entry, val playId: String,
+                  val audio: Int? = null, val subtitle: Int? = null) {
     val id = raw.getString("Id")
     val streams = raw.optJSONArray("MediaStreams").objects()
+    val audioTracks = streams.filter { it.optString("Type") == "Audio" }
+    val subtitles = streams.filter { it.optString("Type") == "Subtitle" }
     val video = streams.firstOrNull { it.optString("Type") == "Video" }
     val height = video?.optInt("Height") ?: 0
     val quality = when {
@@ -61,15 +64,16 @@ class Emby(val session: Session, device: String) {
             if (url.isHttps && url.host == origin.host && url.port == origin.port &&
                 url.encodedPath.startsWith(origin.encodedPath + "/")) {
                 val builder = request.newBuilder().header("X-Emby-Authorization",
-                    "MediaBrowser Client=\"MyEmby\", Device=\"Android TV\", DeviceId=\"$device\", Version=\"0.1.0\"")
+                    "MediaBrowser Client=\"MyEmby\", Device=\"Android TV\", DeviceId=\"$device\", Version=\"${BuildConfig.VERSION_NAME}\"")
                 if (session.token.isNotEmpty()) builder.header("X-Emby-Token", session.token)
                 chain.proceed(builder.build())
             } else chain.proceed(request)
         }.build()
     private val api = http.newBuilder().followRedirects(false).build()
 
-    private suspend fun request(path: String, body: JSONObject? = null) = withContext(Dispatchers.IO) {
+    private suspend fun request(path: String, body: JSONObject? = null, delete: Boolean = false) = withContext(Dispatchers.IO) {
         val builder = Request.Builder().url(root + path)
+        if (delete) builder.delete()
         if (body != null) builder.post(body.toString().toRequestBody("application/json".toMediaType()))
         api.newCall(builder.build()).execute().use {
             if (!it.isSuccessful) throw Problem(when (it.code) {
@@ -94,23 +98,35 @@ class Emby(val session: Session, device: String) {
     suspend fun views() = list("/Users/$user/Views")
     suspend fun resume() = list("/Users/$user/Items/Resume?Limit=12&MediaTypes=Video")
     suspend fun detail(id: String) = Entry(request("/Users/$user/Items/$id"))
-    suspend fun items(parent: Entry?, term: String, start: Int): List<Entry> {
-        val base = "/Users/$user/Items?StartIndex=$start&Limit=30&Fields=Overview&"
-        val query = when {
-            term.isNotBlank() -> "Recursive=true&IncludeItemTypes=Movie,Series,Video&SearchTerm=" + android.net.Uri.encode(term)
-            parent == null -> "Recursive=true&IncludeItemTypes=Movie,Series&SortBy=DateCreated&SortOrder=Descending"
-            parent.type == "Series" || parent.type == "Season" -> "ParentId=${parent.id}&SortBy=SortName"
-            parent.type == "CollectionFolder" -> "ParentId=${parent.id}&Recursive=true&IncludeItemTypes=Movie,Series,Video&SortBy=DateCreated&SortOrder=Descending"
-            else -> "ParentId=${parent.id}"
+    suspend fun items(start: Int, category: String = "全部", parent: String = "",
+                      term: String = "", favorites: Boolean = false, byName: Boolean = false): List<Entry> {
+        val types = when (category) {
+            "电影" -> "Movie"
+            "剧集" -> "Series"
+            else -> "Movie,Series,Video"
         }
-        return list(base + query)
+        val sort = if (byName) "SortBy=SortName&SortOrder=Ascending" else "SortBy=DateCreated&SortOrder=Descending"
+        val query = buildString {
+            append("/Users/$user/Items?Recursive=true&StartIndex=$start&Limit=30&IncludeItemTypes=$types&$sort")
+            if (parent.isNotEmpty()) append("&ParentId=$parent")
+            if (term.isNotBlank()) append("&SearchTerm=${android.net.Uri.encode(term)}")
+            if (favorites) append("&Filters=IsFavorite")
+            if (category == "动漫") append("&Genres=${android.net.Uri.encode("动画")}")
+            if (category == "纪录片") append("&Genres=${android.net.Uri.encode(category)}")
+        }
+        return list(query)
     }
 
-    fun image(item: Entry, backdrop: Boolean): String {
-        val id = if (backdrop) item.series.ifEmpty { item.id } else item.id
-        return "$root/Items/$id/Images/" + if (backdrop) "Backdrop/0?MaxWidth=1280" else "Primary?MaxWidth=320"
+    suspend fun favorite(item: Entry, enabled: Boolean) {
+        val path = "/Users/$user/FavoriteItems/${item.id}"
+        if (enabled) request(path, JSONObject()) else request(path, delete = true)
     }
 
+    suspend fun seasons(series: String) = list("/Shows/$series/Seasons?UserId=$user")
+    suspend fun episodes(series: String, season: String, offset: Int) =
+        list("/Shows/$series/Episodes?UserId=$user&SeasonId=$season&Fields=Overview&StartIndex=$offset&Limit=30")
+
+    fun image(id: String, kind: String, width: Int) = "$root/Items/$id/Images/$kind?MaxWidth=$width"
     suspend fun sources(item: Entry): List<Source> {
         val data = request("/Items/${item.id}/PlaybackInfo?UserId=$user",
             JSONObject().put("EnableTranscoding", false).put("EnableDirectPlay", true))

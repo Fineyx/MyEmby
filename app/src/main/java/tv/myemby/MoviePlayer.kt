@@ -10,7 +10,20 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.unit.Dp
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -111,16 +124,36 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, close: () -> Unit) {
         }
         val listener = object : Player.Listener {
             var previousAudio: Format? = null
+            var audioApplied = false
             override fun onTracksChanged(tracks: Tracks) {
-                val audio = tracks.available(C.TRACK_TYPE_AUDIO).firstOrNull { it.group.isTrackSelected(it.index) } ?: return
+                val audioTracks = tracks.available(C.TRACK_TYPE_AUDIO)
+                if (!audioApplied && source.audio != null && audioTracks.isNotEmpty()) {
+                    audioApplied = true
+                    val preferred = audioTracks.getOrNull(source.audio)
+                    if (preferred != null && !preferred.group.isTrackSelected(preferred.index)) {
+                        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                            .setOverrideForType(TrackSelectionOverride(preferred.group.mediaTrackGroup, preferred.index)).build()
+                        return
+                    }
+                    if (preferred == null) Toast.makeText(context, "音轨不可用，使用默认音轨", Toast.LENGTH_SHORT).show()
+                }
+                val audio = audioTracks.firstOrNull { it.group.isTrackSelected(it.index) } ?: return
                 if (audio.format == previousAudio) return
                 previousAudio = audio.format
                 val subs = tracks.available(C.TRACK_TYPE_TEXT)
-                val choice = chineseTrack(audio.language, subs.map { it.language })?.let { subs[it] }
+                val choice = when (val index = source.subtitle) {
+                    null -> chineseTrack(audio.language, subs.map { it.language })?.let { subs[it] }
+                    -1 -> null
+                    else -> {
+                        val grouped = source.subtitles.indices.sortedBy { source.subtitles[it].optBoolean("IsExternal") }
+                        subs.getOrNull(grouped.indexOf(index))
+                    }
+                }
                 val params = player.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_TEXT)
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, choice == null)
                 if (choice != null) params.setOverrideForType(TrackSelectionOverride(choice.group.mediaTrackGroup, choice.index))
-                else if (!audio.language.chinese) Toast.makeText(context, "未找到可用中文字幕", Toast.LENGTH_SHORT).show()
+                else if (source.subtitle != -1 && (source.subtitle != null || !audio.language.chinese))
+                    Toast.makeText(context, "未找到匹配的可用字幕", Toast.LENGTH_SHORT).show()
                 player.trackSelectionParameters = params.build()
             }
             override fun onPlaybackStateChanged(state: Int) {
@@ -185,7 +218,7 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, close: () -> Unit) {
             }
         }, modifier = Modifier.fillMaxSize())
         if (failure.isEmpty()) {
-            Controls(player, source, speed, waiting, close)
+            Controls(player, view, source, speed, waiting, close)
         } else {
             BackHandler { close() }
             val focus = remember { FocusRequester() }
@@ -219,7 +252,7 @@ private fun ExoPlayer.nextTrack(type: Int): String {
 }
 
 @Composable
-private fun Controls(player: ExoPlayer, source: Source, speed: String, waiting: Boolean, close: () -> Unit) {
+private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed: String, waiting: Boolean, close: () -> Unit) {
     val focus = remember { FocusRequester() }
     var visible by remember { mutableStateOf(true) }
     var selected by remember { mutableIntStateOf(1) }
@@ -229,6 +262,11 @@ private fun Controls(player: ExoPlayer, source: Source, speed: String, waiting: 
     var buffered by remember { mutableLongStateOf(0) }
     var playing by remember { mutableStateOf(true) }
     var lastKey by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    var settings by remember { mutableStateOf(false) }
+    var subtitleSize by remember { mutableIntStateOf(100) }
+    LaunchedEffect(view, visible) {
+        view?.subtitleView?.setBottomPaddingFraction(if (visible) .27f else .08f)
+    }
     LaunchedEffect(Unit) {
         focus.requestFocus()
         while (isActive) {
@@ -260,6 +298,14 @@ private fun Controls(player: ExoPlayer, source: Source, speed: String, waiting: 
                 player.setPlaybackSpeed(listOf(1f, 1.25f, 1.5f, 2f).firstOrNull { it > rate } ?: 1f)
                 tip = "${player.playbackParameters.speed} ×"
             }
+            6 -> {
+                val modes = listOf(AspectRatioFrameLayout.RESIZE_MODE_FIT, AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
+                    AspectRatioFrameLayout.RESIZE_MODE_FILL)
+                val next = (modes.indexOf(view?.resizeMode) + 1) % modes.size
+                view?.resizeMode = modes[next]
+                tip = listOf("适应屏幕", "裁剪填满", "拉伸填满")[next]
+            }
+            7 -> settings = true
         }
     }
     BackHandler { if (visible) visible = false else close() }
@@ -274,7 +320,7 @@ private fun Controls(player: ExoPlayer, source: Source, speed: String, waiting: 
             Key.DirectionLeft, Key.DirectionRight -> {
                 val step = if (event.key == Key.DirectionLeft) -1 else 1
                 if (!visible || selected == -1) { selected = -1; activate(1 + step) }
-                else { selected = (selected + step).coerceIn(0, 5); show() }
+                else { selected = (selected + step).coerceIn(0, 7); show() }
             }
             Key.DirectionUp -> { selected = -1; show() }
             Key.DirectionDown -> { selected = 1; show() }
@@ -288,33 +334,114 @@ private fun Controls(player: ExoPlayer, source: Source, speed: String, waiting: 
         true
     }.focusable()) {
         Box(Modifier.fillMaxSize().clickable { if (visible) visible = false else show() })
-        if (visible || waiting) Column(Modifier.fillMaxWidth()
-            .background(Brush.verticalGradient(listOf(Color.Black, Color.Transparent))).padding(24.dp)) {
-            Text(source.item.label, color = Color.White, fontSize = 20.sp, maxLines = 1)
-            Text("${source.quality}  ·  直放  ·  $speed", color = Mint, fontSize = 15.sp)
+        if (visible || waiting) Row(Modifier.fillMaxWidth()
+            .background(Brush.verticalGradient(listOf(Color.Black.copy(.78f), Color.Transparent))).padding(22.dp)) {
+            Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回", Modifier.size(26.dp).clickable { close() }, Color.White)
+            Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                Text(source.item.label, color = Color.White, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                    fontSize = 23.sp, maxLines = 1)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("${source.quality}   ·   直放   ·   ", color = Color.White, fontSize = 15.sp)
+                    Text(speed, color = Mint, fontSize = 15.sp)
+                }
+            }
+            Clock()
         }
         if (visible) Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-            .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black))).padding(28.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(.94f))))
+            .padding(horizontal = 38.dp, vertical = 28.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Text(tip.ifEmpty { if (selected == -1) "左右快进快退  ·  下键返回控制栏" else "" }, color = Mint)
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(time(position), color = Color.White)
-                Box(Modifier.weight(1f).height(if (selected == -1) 9.dp else 5.dp).background(Color.DarkGray)) {
-                    fun fraction(ms: Long) = (ms.toFloat() / duration.coerceAtLeast(1)).coerceIn(0f, 1f)
-                    Box(Modifier.fillMaxHeight().fillMaxWidth(fraction(buffered)).background(Color.LightGray))
-                    Box(Modifier.fillMaxHeight().fillMaxWidth(fraction(position)).background(Mint))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                Text(time(position), color = Color.White, fontSize = 17.sp)
+                Canvas(Modifier.weight(1f).height(20.dp)) {
+                    fun x(ms: Long) = size.width * (ms.toFloat() / duration.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    fun bar(end: Float, color: Color) = drawLine(color, Offset(0f, center.y),
+                        Offset(end, center.y), 5.dp.toPx(), StrokeCap.Round)
+                    bar(size.width, Color.White.copy(.28f))
+                    bar(x(buffered), Color.White.copy(.4f))
+                    bar(x(position), Mint)
+                    drawCircle(Color.White, (if (selected == -1) 10.dp else 7.dp).toPx(), Offset(x(position), center.y))
                 }
-                Text(time(duration), color = Color.White)
+                Text(time(duration), color = Color.White, fontSize = 17.sp)
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                listOf("−10 秒", if (playing) "暂停" else "播放", "+10 秒", "音轨", "字幕", "倍速")
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                listOf("快退", if (playing) "暂停" else "播放", "快进", "音轨", "字幕", "倍速", "画面", "设置")
                     .forEachIndexed { index, name ->
                         if (index == 3) Spacer(Modifier.weight(1f))
                         val active = index == selected
-                        Text(name, Modifier.background(if (active) Color.White else Slate, RoundedCornerShape(18.dp))
-                            .clickable { selected = index; activate(index) }.padding(14.dp, 9.dp),
-                            color = if (active) Night else Color.White, fontSize = 15.sp)
+                        val ink = if (active) Night else Color.White
+                        Column(Modifier.width(56.dp).clickable { selected = index; activate(index) },
+                            horizontalAlignment = Alignment.CenterHorizontally) {
+                            Box(Modifier.size(if (index < 3) 54.dp else 36.dp)
+                                .background(if (active) Color.White else Color.Transparent, CircleShape),
+                                contentAlignment = Alignment.Center) {
+                                when {
+                                    index == 1 && !playing -> Icon(Icons.Default.PlayArrow, name, Modifier.size(38.dp), ink)
+                                    index == 7 -> Icon(Icons.Default.Settings, name, Modifier.size(28.dp), ink)
+                                    else -> ControlIcon(index, ink, if (index < 3) 34.dp else 26.dp)
+                                }
+                                if (index == 0 || index == 2) Text("10", color = ink, fontSize = 12.sp)
+                            }
+                            if (index >= 3) Text(name, color = if (active) Mint else Color.White, fontSize = 15.sp)
+                        }
                     }
+            }
+        }
+        if (settings) {
+            fun dismiss() { settings = false; show() }
+            AlertDialog(onDismissRequest = { dismiss() },
+                title = { Text("播放设置", color = Color.White) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(source.label, color = Dim)
+                        TvButton("字幕大小   $subtitleSize%", compact = true) {
+                            subtitleSize = when (subtitleSize) { 100 -> 125; 125 -> 150; 150 -> 75; else -> 100 }
+                            view?.subtitleView?.setFractionalTextSize(.0533f * subtitleSize / 100)
+                        }
+                        Text("已缓冲  ${(buffered - position).coerceAtLeast(0) / 1000} 秒", color = Mint)
+                    }
+                }, confirmButton = { TvButton("完成") { dismiss() } })
+        }
+    }
+}
+
+@Composable
+private fun ControlIcon(index: Int, ink: Color, side: Dp) {
+    Canvas(Modifier.size(side)) {
+        val u = size.width / 24f
+        val stroke = Stroke(width = 1.8f * u, cap = StrokeCap.Round)
+        fun point(x: Int, y: Int) = Offset(x * u, y * u)
+        fun line(x: Int, y: Int, a: Int, b: Int) = drawLine(ink, point(x, y), point(a, b), stroke.width, StrokeCap.Round)
+        when (index) {
+            0, 2 -> {
+                val direction = if (index == 0) -1 else 1
+                drawArc(ink, -90f, direction * -302f, false, point(2, 2), Size(20*u, 20*u), style = stroke)
+                line(12, 2, 12 - direction*3, 0)
+                line(12, 2, 12 - direction*3, 5)
+            }
+            1 -> for (x in listOf(5, 14)) drawRoundRect(ink, point(x, 4), Size(5*u, 16*u), androidx.compose.ui.geometry.CornerRadius(u))
+            3 -> {
+                drawArc(ink, 180f, 180f, false, point(2, 2), Size(20*u, 20*u), style = stroke)
+                for (x in listOf(2, 17)) drawRoundRect(ink, point(x, 12), Size(5*u, 9*u),
+                    androidx.compose.ui.geometry.CornerRadius(u), style = stroke)
+            }
+            4 -> {
+                val outline = Path().apply {
+                    moveTo(2*u, 3*u); lineTo(22*u, 3*u); lineTo(22*u, 18*u); lineTo(10*u, 18*u)
+                    lineTo(5*u, 22*u); lineTo(5*u, 18*u); lineTo(2*u, 18*u); close()
+                }
+                drawPath(outline, ink, style = stroke)
+                line(6, 8, 18, 8); line(6, 13, 15, 13)
+            }
+            5 -> {
+                drawCircle(ink, 10*u, style = stroke)
+                line(12, 12, 17, 7)
+                drawCircle(ink, 2*u)
+            }
+            6 -> {
+                drawRoundRect(ink, point(2, 3), Size(20*u, 15*u), androidx.compose.ui.geometry.CornerRadius(2*u), style = stroke)
+                line(7, 22, 17, 22)
             }
         }
     }

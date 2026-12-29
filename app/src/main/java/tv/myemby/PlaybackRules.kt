@@ -7,13 +7,14 @@ data class Language(val code: String, val label: String = "", val forced: Boolea
     private val name = label.lowercase()
     val chinese = tag.substringBefore('-') in setOf("zh", "chi", "zho", "cmn", "yue") ||
         listOf("中文", "简体", "繁体", "国语", "粤语", "普通话", "chinese", "中字").any(name::contains)
-    val rank = when {
+    val scriptRank = when {
         !chinese -> 100
         "hant" in tag || tag.endsWith("-tw") || tag.endsWith("-hk") ||
             "繁" in name || "traditional" in name -> 2
         "hans" in tag || tag.endsWith("-cn") || "简" in name || "simplified" in name -> 0
         else -> 1
-    } + if (forced) 3 else 0
+    }
+    val rank = scriptRank + if (forced) 3 else 0
 }
 
 fun chineseTrack(audio: Language, subtitles: List<Language>): Int? {

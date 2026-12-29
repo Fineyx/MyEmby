@@ -5,6 +5,13 @@ import org.junit.Test
 import org.json.JSONObject
 
 class RulesTest {
+    @Test fun compactTrackNames() {
+        val audio = JSONObject("""{"Language":"eng","Channels":6,"DisplayTitle":"eng AAC 5.1 (Default)"}""")
+        val subtitle = JSONObject("""{"Type":"Subtitle","Language":"chi","DisplayTitle":"chi 简中 (SUBRIP)"}""")
+        assertEquals("英语 5.1", audio.shortTrack())
+        assertEquals("简体中文", subtitle.shortTrack())
+    }
+
     @Test fun progressAndDirectStream() {
         val item = Entry(JSONObject("""{"Id":"movie","UserData":{"PlaybackPositionTicks":36000000000}}"""))
         val source = Source(JSONObject("""{"Id":"source","Container":"mkv"}"""), item, "play")

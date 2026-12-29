@@ -5,12 +5,16 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.*
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -26,7 +30,6 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.*
@@ -35,7 +38,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Text
 import coil.ImageLoader
-import coil.compose.AsyncImage
 import coil.request.CachePolicy
 import kotlinx.coroutines.*
 
@@ -144,14 +146,20 @@ private fun Login(store: SessionStore, onLogin: (Session) -> Unit) {
     }
 }
 
-private class Page(val parent: Entry? = null, val mode: String = "首页") {
+private class Page(val mode: String, val parent: Entry? = null) {
     val entries = mutableStateListOf<Entry>()
+    val grid = LazyGridState()
+    val row = LazyListState()
     var selected by mutableStateOf<Entry?>(null)
-    var term by mutableStateOf("")
-    var more by mutableStateOf(false)
-    var loaded by mutableStateOf(false)
-    val scroll = LazyGridState()
     var restore: String? = null
+    var term by mutableStateOf("")
+    var category by mutableStateOf("全部")
+    var view by mutableStateOf<Entry?>(null)
+    var byName by mutableStateOf(false)
+    var more by mutableStateOf(false)
+    var continuing by mutableStateOf(false)
+    var loaded by mutableStateOf(false)
+    var season by mutableStateOf<Entry?>(null)
 }
 
 @Composable
@@ -160,203 +168,317 @@ private fun Browser(api: Emby, logout: () -> Unit) {
     val loader = remember { ImageLoader.Builder(context).okHttpClient(api.http)
         .diskCachePolicy(CachePolicy.DISABLED).build() }
     DisposableEffect(loader) { onDispose { loader.shutdown() } }
-    val stack = remember { mutableStateListOf(Page()) }
+    val stack = remember { mutableStateListOf(Page("首页")) }
     val page = stack.last()
     var playback by remember { mutableStateOf<Pair<Source, Long>?>(null) }
+    var settings by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf(false) }
     fun back() { if (stack.size > 1) stack.removeAt(stack.lastIndex) }
+    fun open(item: Entry) {
+        stack.add(Page(if (item.type == "Series") "选集" else "详情", item))
+    }
+    fun play(source: Source, ms: Long) { playback = source to ms }
     BackHandler(stack.size > 1 && playback == null) { back() }
     val playing = playback
     if (playing != null) {
         MoviePlayer(api, playing.first, playing.second) {
-            stack.forEach { if (it.mode == "继续观看") it.loaded = false }
+            stack.first().loaded = false
             playback = null
         }
         return
     }
-    if (confirm) AlertDialog(onDismissRequest = { confirm = false },
-        title = { Text("退出当前账号？", color = Color.White) },
-        confirmButton = { Action("退出登录") { confirm = false; logout() } },
-        dismissButton = { Action("取消") { confirm = false } })
+    if (settings) AlertDialog(onDismissRequest = { settings = false },
+        title = { Text(if (confirm) "退出当前账号？" else "设置", color = Color.White) },
+        text = { Text(if (confirm) "此设备将清除登录信息" else
+            "MyEmby TV   v${BuildConfig.VERSION_NAME}\n${api.session.server.removeSuffix("/emby")}\n原画直放  ·  外语自动选择中文字幕", color = Dim) },
+        confirmButton = { TvButton(if (confirm) "确认退出" else "退出登录") {
+            if (confirm) logout() else confirm = true
+        } }, dismissButton = { TvButton("返回") { settings = false } })
     key(page) {
-        if (page.parent?.playable == true) {
-            Details(api, loader, page.parent, ::back) { s, position -> playback = s to position }
-        } else {
-            Shelf(api, loader, page, ::back, { confirm = true }) { next ->
-                if (next.mode == "首页") { while (stack.size > 1) back() }
-                else {
-                    if (next.parent == null) while (stack.size > 1) back()
-                    stack.add(next)
-                }
+        when (page.mode) {
+            "选集" -> Episodes(api, loader, page, ::back, ::open)
+            "详情" -> Details(api, loader, page.parent!!, ::back, ::play) {
+                stack.filter { it.mode == "收藏" }.forEach { it.loaded = false }
+            }
+            else -> Shelf(api, loader, page, ::open, ::play, { confirm = false; settings = true }) { name ->
+                while (stack.size > 1) back()
+                if (name != "首页") stack.add(Page(name))
             }
         }
     }
 }
 
 @Composable
-private fun Shelf(api: Emby, loader: ImageLoader, page: Page, back: () -> Unit,
-                  logout: () -> Unit, open: (Page) -> Unit) {
+private fun Shelf(api: Emby, loader: ImageLoader, page: Page, open: (Entry) -> Unit,
+                  play: (Source, Long) -> Unit, settings: () -> Unit, select: (String) -> Unit) {
+    val home = page.mode == "首页"
+    val search = page.mode == "搜索"
+    val scope = rememberCoroutineScope()
+    val start = remember { FocusRequester() }
+    val inputFocus = remember { FocusRequester() }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
-    val scope = rememberCoroutineScope()
-    val search = page.mode == "搜索"
-    val home = page.mode == "首页"
     var input by remember { mutableStateOf(page.term) }
-    val first = remember { FocusRequester() }
+    var views by remember { mutableStateOf(emptyList<Entry>()) }
+    var picking by remember { mutableStateOf(false) }
+    val lastView = page.view
     fun load(reset: Boolean) {
         if (busy) return
+        busy = true
+        error = ""
         scope.launch {
-            busy = true
-            error = ""
             try {
                 val offset = if (reset) 0 else page.entries.size
-                val result = when (page.mode) {
-                    "媒体库" -> api.views()
-                    "继续观看" -> api.resume()
-                    else -> api.items(page.parent, page.term, offset)
+                val recent = if (home) try { api.resume() } catch (e: Problem) {
+                    if (e.reason.endsWith("404")) emptyList() else throw e
+                } else emptyList()
+                val items = recent.ifEmpty {
+                    api.items(offset, page.category, page.view?.id.orEmpty(), page.term, page.mode == "收藏", page.byName)
                 }
-                if (reset) page.entries.clear()
-                page.entries.addAll(result.filter { next -> page.entries.none { it.id == next.id } })
-                page.more = result.size == 30 && page.entries.size > offset && page.mode != "媒体库"
+                if (reset) {
+                    page.entries.clear()
+                    page.more = false
+                    if (!home) page.grid.requestScrollToItem(0)
+                }
+                page.continuing = recent.isNotEmpty()
+                val ids = page.entries.mapTo(mutableSetOf()) { it.id }
+                page.entries.addAll(items.filter { ids.add(it.id) })
+                page.more = !home && items.size == 30 && page.entries.size > offset
                 page.loaded = true
-                if (reset) page.selected = page.entries.firstOrNull()
+                if (reset) {
+                    page.selected = page.entries.find { it.id == page.selected?.id } ?: page.entries.firstOrNull()
+                    if (page.restore !in ids) page.restore = null
+                }
             } catch (e: Exception) { error = e.hint() }
             finally { busy = false }
         }
     }
     LaunchedEffect(Unit) {
-        first.requestFocus()
+        if (page.restore == null || !page.loaded) {
+            if (search) inputFocus.requestFocus() else start.requestFocus()
+        }
         if (!page.loaded && (!search || page.term.isNotEmpty())) load(true)
     }
-    val hero = page.selected
-    Box(Modifier.fillMaxSize()) {
-        if (home && hero != null) Art(api, loader, hero)
-        Column(Modifier.fillMaxSize().padding(horizontal = 28.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("▶ MyEmby", color = Mint, fontWeight = FontWeight.Bold, fontSize = 21.sp,
-                    modifier = Modifier.weight(1f))
-                if (page.parent == null) {
-                    listOf("首页", "媒体库", "继续观看", "搜索").forEach { name ->
-                        val active = page.mode == name
-                        Action(name, if (active && !search) Modifier.focusRequester(first) else Modifier, active) {
-                            if (!active) open(Page(mode = name)) else if (!search) load(true)
-                        }
-                    }
-                    Action("退出", click = logout)
-                } else Action("‹ 返回", Modifier.focusRequester(first), click = back)
-            }
-            if (search) Row(horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(input, { input = it }, Modifier.weight(1f).focusRequester(first),
-                    singleLine = true, placeholder = { Text("输入片名", color = Color.LightGray) })
-                Action("搜索影片") {
-                    if (!busy && input.isNotBlank()) {
-                        page.term = input.trim()
-                        scope.launch { page.scroll.scrollToItem(0) }
+    fun detail(item: Entry) {
+        page.restore = item.id
+        open(item)
+    }
+    if (picking) AlertDialog(onDismissRequest = { picking = false },
+        title = { Text("选择媒体库", color = Color.White) },
+        text = {
+            LazyColumn(Modifier.heightIn(max = 240.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(listOf<Entry?>(null) + views) { view ->
+                    TvButton(view?.title ?: "全部媒体库", Modifier.fillMaxWidth(), compact = true,
+                        active = lastView?.id == view?.id) {
+                        page.view = view
+                        page.category = "全部"
+                        picking = false
                         load(true)
                     }
                 }
             }
+        }, confirmButton = { TvButton("返回") { picking = false } })
+    Box(Modifier.fillMaxSize().background(Shade)) {
+        val hero = page.selected
+        if (home && hero != null) Art(api, loader, hero)
+        Column {
+            TopBar(page.mode, { if (it != page.mode) select(it) else if (!search) load(true) }, settings, start)
             if (home && hero != null) {
-                Spacer(Modifier.height(14.dp))
-                Text(hero.label, color = Color.White, fontSize = 31.sp, fontWeight = FontWeight.Bold,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(hero.raw.optString("Overview").ifBlank {
-                    listOf(if (hero.type == "Series") "剧集" else "电影",
-                        hero.raw.optString("ProductionYear"), hero.raw.optString("OfficialRating"))
-                        .filter { it.isNotBlank() }.joinToString("   ·   ")
-                }, color = Mint,
-                    modifier = Modifier.fillMaxWidth(.64f), fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Home(api, loader, page, hero, ::detail, play)
+                return@Column
             }
-            Text(page.parent?.title ?: if (home) "最近入库" else page.mode, color = Color.White,
-                fontSize = 19.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-            if (error.isNotEmpty()) Action("$error · 重试") { load(!page.loaded) }
-            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (!busy && page.loaded && page.entries.isEmpty()) Text("暂无内容", color = Color.LightGray)
-            LazyVerticalGrid(GridCells.Adaptive(124.dp), state = page.scroll,
-                horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                items(page.entries, key = { it.id }) { item ->
-                    var focus by remember { mutableStateOf(false) }
-                    val card = remember { FocusRequester() }
-                    LaunchedEffect(Unit) {
-                        if (page.restore == item.id) {
-                            withFrameNanos { }
-                            card.requestFocus()
-                            page.restore = null
-                        }
-                    }
-                    val shape = RoundedCornerShape(10.dp)
-                    Column(Modifier.focusRequester(card).onFocusChanged { focus = it.isFocused; if (focus) page.selected = item }
-                        .clip(shape).background(if (focus) Color.White else Slate)
-                        .border(3.dp, if (focus) Color.White else Color.Transparent, shape)
-                        .clickable { page.restore = item.id; open(Page(item, "浏览")) }) {
-                        AsyncImage(api.image(item, false), null, loader, Modifier.fillMaxWidth()
-                            .aspectRatio(if (home || item.type == "Episode") 1.45f else .69f), contentScale = ContentScale.Crop)
-                        if (item.duration > 0 && item.resume > 0) LinearProgressIndicator(
-                            progress = { (item.resume.toFloat() / item.duration).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
-                        Text(item.label, Modifier.padding(8.dp), color = if (focus) Night else Color.White,
-                            fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (search) Row(Modifier.fillMaxWidth().padding(horizontal = 26.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(input, { input = it }, Modifier.weight(1f).focusRequester(inputFocus),
+                    singleLine = true, placeholder = { Text("输入片名", color = Dim) })
+                TvButton("搜索", icon = Icons.Default.Search) {
+                    if (!busy && input.isNotBlank()) { page.term = input.trim(); load(true) }
+                }
+            } else if (!home) Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                listOf("全部", "电影", "剧集", "动漫", "纪录片").forEach { name ->
+                    TvButton(name, active = page.category == name, compact = true) {
+                        if (!busy && page.category != name) { page.category = name; load(true) }
                     }
                 }
-                if (page.more && !busy) item { Action("加载更多") { load(false) } }
+                Spacer(Modifier.weight(1f))
+                if (page.mode == "媒体库") TvButton(lastView?.title ?: "分库", Modifier.widthIn(max = 128.dp),
+                    compact = true, icon = Icons.Default.ArrowDropDown) {
+                    if (!busy) scope.launch {
+                        try { if (views.isEmpty()) views = api.views(); picking = true }
+                        catch (e: Exception) { error = e.hint() }
+                    }
+                }
+                TvButton(if (page.byName) "按名称" else "最新添加", icon = Icons.AutoMirrored.Filled.List,
+                    compact = true, transparent = true) {
+                    if (!busy) { page.byName = !page.byName; load(true) }
+                }
+            }
+            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (error.isNotEmpty()) TvButton("$error · 重试") { load(true) }
+            if (!busy && page.loaded && page.entries.isEmpty()) Text(
+                if (page.mode == "收藏") "还没有收藏，进入影片详情按心形按钮即可收藏" else "暂无内容",
+                Modifier.padding(28.dp), color = Dim)
+            if (!home) LazyVerticalGrid(GridCells.Fixed(6), state = page.grid,
+                contentPadding = PaddingValues(22.dp, 9.dp, 22.dp, 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(9.dp), verticalArrangement = Arrangement.spacedBy(19.dp)) {
+                items(page.entries, key = { it.id }) { item ->
+                    val focus = remember { FocusRequester() }
+                    Restore(page, item, focus)
+                    Cover(api, loader, item, Modifier.focusRequester(focus), selected = { page.selected = item }) { detail(item) }
+                }
+                if (page.more) item { TvButton("加载更多", compact = true) { load(false) } }
             }
         }
     }
 }
 
 @Composable
-private fun Art(api: Emby, loader: ImageLoader, item: Entry) {
-    AsyncImage(api.image(item, true), null, loader, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-    Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(listOf(Night, Night.copy(alpha = .22f))))
-        .background(Brush.verticalGradient(listOf(Color.Transparent, Night))))
+private fun Restore(page: Page, entry: Entry, focus: FocusRequester) {
+    LaunchedEffect(entry.id) {
+        if (page.restore == entry.id) {
+            withFrameNanos { }
+            focus.requestFocus()
+            page.restore = null
+        }
+    }
 }
 
 @Composable
-private fun Details(api: Emby, loader: ImageLoader, entry: Entry, back: () -> Unit,
-                    play: (Source, Long) -> Unit) {
-    var sources by remember { mutableStateOf(emptyList<Source>()) }
-    var version by remember { mutableIntStateOf(0) }
-    var item by remember { mutableStateOf(entry) }
+private fun ColumnScope.Home(api: Emby, loader: ImageLoader, page: Page, hero: Entry,
+                             detail: (Entry) -> Unit, play: (Source, Long) -> Unit) {
+    val action = remember { FocusRequester() }
+    var rich by remember(hero.id) { mutableStateOf(hero) }
+    var loading by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    LaunchedEffect(hero.id) {
+        delay(260)
+        try { rich = api.detail(hero.id) } catch (_: java.io.IOException) { }
+        catch (_: org.json.JSONException) { }
+    }
+    LaunchedEffect(Unit) { if (page.restore == null) action.requestFocus() }
+    Column(Modifier.weight(1f).fillMaxWidth().padding(start = 46.dp), verticalArrangement = Arrangement.Center) {
+        val video = rich.raw.optJSONArray("MediaStreams").objects().find { it.optString("Type") == "Video" }
+        val width = video?.optInt("Width") ?: 0
+        Heading(rich, when {
+            width >= 3840 -> "4K"
+            width >= 1920 -> "1080P"
+            width >= 1280 -> "720P"
+            else -> ""
+        })
+        Spacer(Modifier.height(22.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            val text = when { loading -> "连接中…"; !hero.playable -> "选集"; hero.resume > 0 -> "继续播放"; else -> "播放" }
+            TvButton(text, Modifier.focusRequester(action), icon = Icons.Default.PlayArrow, pill = true) {
+                if (!hero.playable) detail(hero)
+                else if (!loading) {
+                    loading = true
+                    scope.launch {
+                        try { play(api.sources(hero).first(), hero.resume) }
+                        catch (e: Exception) {
+                            if (isActive) android.widget.Toast.makeText(context, e.hint(), android.widget.Toast.LENGTH_LONG).show()
+                        } finally { loading = false }
+                    }
+                }
+            }
+            TvButton("详情") { detail(hero) }
+        }
+    }
+    Text(if (page.continuing) "继续观看" else "最近入库", Modifier.padding(start = 28.dp, bottom = 12.dp),
+        color = Color.White, fontWeight = FontWeight.Bold, fontSize = 21.sp)
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(bottom = 22.dp)) {
+        val width = (maxWidth - 84.dp) / 5
+        LazyRow(Modifier.padding(horizontal = 22.dp), state = page.row,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(page.entries, key = { it.id }) { item ->
+                val focus = remember { FocusRequester() }
+                Restore(page, item, focus)
+                Cover(api, loader, item, Modifier.width(width).focusRequester(focus), wide = true,
+                    selected = { page.selected = item }) { detail(item) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Episodes(api: Emby, loader: ImageLoader, page: Page, back: () -> Unit, open: (Entry) -> Unit) {
+    val series = page.parent!!
+    var info by remember { mutableStateOf(series) }
+    var seasons by remember { mutableStateOf(emptyList<Entry>()) }
+    var busy by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf("") }
     var retry by remember { mutableIntStateOf(0) }
-    val first = remember { FocusRequester() }
-    LaunchedEffect(retry) {
+    val scope = rememberCoroutineScope()
+    suspend fun load(season: Entry, more: Boolean = false) {
+        if (!more && page.season?.id != season.id) {
+            page.selected = null
+            page.entries.clear()
+            page.season = season
+            page.more = false
+            page.row.requestScrollToItem(0)
+        }
+        busy = true
         error = ""
         try {
-            item = api.detail(entry.id)
-            sources = api.sources(item)
+            val batch = api.episodes(series.id, season.id, page.entries.size)
+            val ids = page.entries.mapTo(mutableSetOf()) { it.id }
+            val fresh = batch.filter { ids.add(it.id) }
+            page.entries.addAll(fresh)
+            page.more = fresh.isNotEmpty() && batch.size == 30
+            if (page.selected == null) page.selected = page.entries.firstOrNull()
         } catch (e: Exception) { error = e.hint() }
+        finally { busy = false }
     }
-    Art(api, loader, item)
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(36.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Action("‹ 返回", click = back)
-        Text(item.label, fontSize = 34.sp, color = Color.White, fontWeight = FontWeight.Bold)
-        Text(listOf(item.raw.optString("ProductionYear"), item.title.takeIf { item.type == "Episode" }.orEmpty(),
-            "${item.duration / 60000} 分钟").filter { it.isNotEmpty() }.joinToString("   ·   "), color = Mint)
-        Text(item.raw.optString("Overview"), color = Color.White, maxLines = 4, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.fillMaxWidth(.7f))
-        val source = sources.getOrNull(version)
-        when {
-            source != null -> {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Action(if (item.resume > 0) "▶ 继续播放" else "▶ 播放", Modifier.focusRequester(first)) {
-                        play(source, item.resume)
+    LaunchedEffect(retry) {
+        try {
+            info = api.detail(series.id)
+            seasons = api.seasons(series.id)
+            val season = page.season ?: seasons.firstOrNull { it.raw.optInt("IndexNumber") > 0 } ?: seasons.firstOrNull()
+            if (season == null) throw Problem("未找到可用季")
+            if (page.entries.isEmpty() || error.isNotBlank()) load(season) else busy = false
+        } catch (e: Exception) { error = e.hint(); busy = false }
+    }
+    val selected = page.selected
+    Art(api, loader, info)
+    Column(Modifier.fillMaxSize()) {
+        BackBar(back)
+        Column(Modifier.weight(1f).fillMaxWidth().padding(start = 44.dp), verticalArrangement = Arrangement.Center) {
+            Heading(info, seasons = seasons.size)
+            if (selected != null) {
+                Spacer(Modifier.height(12.dp))
+                Text("第 ${selected.raw.optInt("IndexNumber")} 集   ${selected.title}", Modifier.fillMaxWidth(.68f),
+                    color = Color.White, fontWeight = FontWeight.Bold, fontSize = 23.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(selected.raw.optString("Overview"), Modifier.fillMaxWidth(.61f), color = Color.White,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 16.sp)
+            }
+        }
+        if (error.isNotBlank()) TvButton("$error · 重试") { retry++ }
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        LazyRow(contentPadding = PaddingValues(horizontal = 28.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            items(seasons, key = { it.id }) { season ->
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    TvButton(season.title, transparent = true, compact = true) {
+                        if (!busy && season.id != page.season?.id) scope.launch { load(season) }
                     }
-                    if (item.resume > 0) Action("从头播放") { play(source, 0) }
+                    Box(Modifier.size(60.dp, 4.dp).background(if (page.season?.id == season.id) Mint else Color.Transparent, CircleShape))
                 }
-                Action("版本  ·  ${source.label}   ${version + 1}/${sources.size}") {
-                    version = (version + 1) % sources.size
+            }
+        }
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 20.dp)) {
+            val width = (maxWidth - 80.dp) / 4
+            if (page.entries.isEmpty() && !busy && error.isEmpty()) Text("本季暂无剧集", Modifier.padding(24.dp), color = Dim)
+            LazyRow(Modifier.padding(horizontal = 22.dp), state = page.row,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                itemsIndexed(page.entries, key = { _, item -> item.id }) { index, item ->
+                    val focus = remember { FocusRequester() }
+                    Restore(page, item, focus)
+                    if (index == 0) LaunchedEffect(item.id) { if (page.restore == null) focus.requestFocus() }
+                    Cover(api, loader, item, Modifier.width(width).focusRequester(focus), episode = true,
+                        selected = { page.selected = item }) { page.restore = item.id; open(item) }
                 }
-                Text("原画直放   ·   外语自动选择中文字幕", color = Mint)
-                LaunchedEffect(Unit) { first.requestFocus() }
+                if (page.more) item { TvButton("更多剧集") { if (!busy) scope.launch { load(page.season!!, true) } } }
             }
-            error.isNotBlank() -> {
-                Action("$error · 重试", Modifier.focusRequester(first)) { retry++ }
-                LaunchedEffect(Unit) { first.requestFocus() }
-            }
-            else -> CircularProgressIndicator()
         }
     }
 }

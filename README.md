@@ -1,8 +1,8 @@
-# MyEmby TV · 0.1.0
+# MyEmby TV · 0.2.0
 
 用遥控器浏览 Emby 媒体库、选集和原画直放。支持外语自动选择中文字幕、实时网速显示和断点续播。
 
-**[下载 Android TV 测试版 APK（13.45 MiB）](https://github.com/Fineyx/MyEmby/releases/download/v0.1.0/MyEmby-TV-0.1.0-debug.apk)** · [发布说明](https://github.com/Fineyx/MyEmby/releases/tag/v0.1.0) · [使用指南](docs/guide.md)
+**[下载 Android TV 测试版 APK（13.07 MiB）](https://github.com/Fineyx/MyEmby/releases/download/v0.2.0/MyEmby-TV-0.2.0-debug.apk)** · [发布说明](https://github.com/Fineyx/MyEmby/releases/tag/v0.2.0) · [使用指南](docs/guide.md)
 
 适用于 Android 6.0 及以上。需要自备可用的 Emby 账号和 HTTPS 服务器。当前为调试签名测试版。
 
@@ -26,7 +26,7 @@
 
 1. 下载上方 APK，复制到 U 盘，在电视或投影仪的文件管理器里打开安装包。
 2. 打开 MyEmby，核对预填的服务器地址。使用其他服务器时先修改地址，再输入账号和密码。
-3. 用方向键选中海报，按确认进入详情。若有多个片源，按「版本」循环切换，选好后按「播放」。
+3. 用方向键选中海报，按确认进入详情。在「版本」「音轨」「字幕」中选好播放选项，再按「播放」。
 
 | 播放中 | 操作 |
 | --- | --- |
