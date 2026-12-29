@@ -8,10 +8,19 @@ android {
     compileSdk 35
     defaultConfig {
         applicationId 'tv.myemby'
+        manifestPlaceholders = [appLabel: 'MyEmby']
         minSdk 23
         targetSdk 35
-        versionCode 6
-        versionName '0.4.2'
+        versionCode 7
+        versionName '0.4.3'
+    }
+    buildTypes {
+        debug {
+            if (project.providers.gradleProperty('sideBySide').getOrElse('false').toBoolean()) {
+                applicationIdSuffix '.preview'
+                manifestPlaceholders = [appLabel: 'MyEmby 预览']
+            }
+        }
     }
     buildFeatures { compose true; buildConfig true }
     compileOptions {

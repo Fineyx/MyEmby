@@ -14,8 +14,16 @@ import javax.crypto.spec.GCMParameterSpec
 
 data class Session(val server: String, val user: String, val token: String)
 
+// The server can include a reverse-proxy path. A renewed token still belongs to the same account.
+internal val Session.helperKey get() = "helper:${server.length}:$server:$user"
+
 class SessionStore(context: Context) {
     private val prefs = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
+    init {
+        // Older versions stored one unscoped endpoint. Never assign it to a guessed account.
+        if (prefs.contains("helper")) prefs.edit().remove("helper").apply()
+    }
+
     val device = prefs.getString("device", null) ?: UUID.randomUUID().toString().also {
         prefs.edit().putString("device", it).apply()
     }
@@ -49,9 +57,11 @@ class SessionStore(context: Context) {
         }.getOrNull()
     }
 
-    var helper: String
-        get() = prefs.getString("helper", "") ?: ""
-        set(value) = prefs.edit().putString("helper", value).apply()
+    fun helper(session: Session) = prefs.getString(session.helperKey, null).orEmpty()
+
+    fun setHelper(session: Session, value: String) {
+        prefs.edit().putString(session.helperKey, value.takeIf { it.isNotBlank() }).apply()
+    }
 
     fun clear() = prefs.edit().remove("login").apply()
 }

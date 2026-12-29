@@ -94,31 +94,20 @@ fun Details(api: Emby, loader: ImageLoader, entry: Entry, back: () -> Unit,
             "音轨" -> audio?.let { it + 1 } ?: 0
             else -> subtitle?.let { it + 2 } ?: 0
         }
-        val initial = remember { FocusRequester() }
-        AlertDialog(onDismissRequest = { choosing = "" }, title = { Text(choosing, color = Color.White) },
-            text = {
-                LazyColumn(Modifier.heightIn(max = 240.dp), state = rememberLazyListState(current),
-                    verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    itemsIndexed(choices) { index, name ->
-                        val modifier = if (current == index) Modifier.focusRequester(initial) else Modifier
-                        TvButton(name, modifier.fillMaxWidth(), compact = true, active = current == index) {
-                            when (choosing) {
-                                "版本" -> version = index
-                                "音轨" -> {
-                                    audio = if (index == 0) null else index - 1
-                                    api.watch?.audio(source, audio)
-                                }
-                                else -> {
-                                    subtitle = if (index == 0) null else index - 2
-                                    api.watch?.subtitle(source, subtitle)
-                                }
-                            }
-                            choosing = ""
-                        }
-                        if (current == index) LaunchedEffect(Unit) { initial.requestFocus() }
-                    }
+        ChoiceDialog(choosing, choices, current, { choosing = "" }) { index ->
+            when (choosing) {
+                "版本" -> version = index
+                "音轨" -> {
+                    audio = if (index == 0) null else index - 1
+                    api.watch?.audio(source, audio)
                 }
-            }, confirmButton = { TvButton("返回") { choosing = "" } })
+                else -> {
+                    subtitle = if (index == 0) null else index - 2
+                    api.watch?.subtitle(source, subtitle)
+                }
+            }
+            choosing = ""
+        }
     }
     val actors = remember(item) { item.raw.optJSONArray("People").objects().filter {
         it.optString("Type") == "Actor" && it.has("Id")
@@ -134,10 +123,11 @@ fun Details(api: Emby, loader: ImageLoader, entry: Entry, back: () -> Unit,
             Spacer(Modifier.height(16.dp))
             if (source != null) {
                 val selected = remember(source, audio, subtitle) { source.copy(audio = audio, subtitle = subtitle) }
+                val resume = item.resumeFrom(entry)
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    TvButton(if (item.resume > 0) "继续播放" else "播放", Modifier.focusRequester(focus),
-                        icon = Icons.Default.PlayArrow, pill = true) { play(selected, item.resume) }
-                    if (item.resume > 0) TvButton("从头播放") { play(selected, 0) }
+                    TvButton(if (resume > 0) "继续播放" else "播放", Modifier.focusRequester(focus),
+                        icon = Icons.Default.PlayArrow, pill = true) { play(selected, resume) }
+                    if (resume > 0) TvButton("从头播放") { play(selected, 0) }
                     TvButton("", icon = if (favorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
                         active = favorite, description = if (favorite) "取消收藏" else "收藏") {
                         if (!saving) scope.launch {

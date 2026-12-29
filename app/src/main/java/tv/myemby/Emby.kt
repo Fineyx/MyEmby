@@ -2,6 +2,7 @@ package tv.myemby
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -30,13 +31,31 @@ fun helperRoot(input: String): String {
     return url.toString().trimEnd('/')
 }
 
+private fun HttpUrl.below(base: HttpUrl) = scheme == base.scheme && host == base.host &&
+    port == base.port && encodedPath.startsWith(base.encodedPath.trimEnd('/') + "/")
+
+internal fun helperStatus(data: JSONObject): String {
+    if (!data.optBoolean("ok")) throw Problem("Helper 状态异常")
+    if (!data.optBoolean("configured")) throw Problem("Helper 未配置 Emby 服务器，请编辑电脑上的 config.json")
+    return when (data.opt("server_match")) {
+        true -> "Helper 连接成功 · v${data.optString("version")}"
+        false -> throw Problem("Helper 配置的 Emby 服务器与当前账号不一致")
+        else -> throw Problem("Helper 未能核对 Emby 服务器，请检查 Helper 版本或代理配置")
+    }
+}
+
 fun JSONArray?.objects() = List(this?.length() ?: 0) { this!!.getJSONObject(it) }
 data class Entry(val raw: JSONObject) {
     val id = raw.getString("Id")
     val type = raw.optString("Type")
     val title = raw.optString("Name")
     val series = raw.optString("SeriesId")
-    val resume = raw.optJSONObject("UserData")?.optLong("PlaybackPositionTicks")?.div(10000) ?: 0L
+    private val userData = raw.optJSONObject("UserData")
+    private val position = userData?.optLong("PlaybackPositionTicks", -1L)?.takeIf { it >= 0 }
+    val resume = position?.div(10_000L) ?: 0L
+    // A detail response can omit progress. An explicit zero resets an older list position.
+    fun resumeFrom(listing: Entry): Long =
+        if (position == null && userData?.optBoolean("Played") != true && id == listing.id) listing.resume else resume
     val duration = raw.optLong("RunTimeTicks") / 10000
     val label = if (type == "Episode") raw.optString("SeriesName") + " · 第" +
         raw.optInt("ParentIndexNumber") + "季 第" + raw.optInt("IndexNumber") + "集" else title
@@ -48,42 +67,68 @@ data class Source(val raw: JSONObject, val item: Entry, val playId: String,
     val id = raw.getString("Id")
     val streams = raw.optJSONArray("MediaStreams").objects()
     val audioTracks = streams.filter { it.optString("Type") == "Audio" }
-    val subtitles = streams.filter { it.optString("Type") == "Subtitle" }
+    // Media3 places sidecar tracks after embedded tracks. Keep the picker and saved indices aligned.
+    val subtitles = streams.filter {
+        it.optString("Type") == "Subtitle" && (!it.optBoolean("IsExternal") || it.externalSubtitleFormat() != null)
+    }.sortedBy { it.optBoolean("IsExternal") }
     val video = streams.firstOrNull { it.optString("Type") == "Video" }
+    val bitrate = video?.optLong("BitRate")?.takeIf { it > 0 } ?: raw.optLong("BitRate").coerceAtLeast(0)
     val height = video?.optInt("Height") ?: 0
     val quality = when {
         (video?.optInt("Width") ?: 0) >= 3840 -> "4K"
         height > 0 -> "${height}P"
         else -> raw.optString("Container").uppercase()
     }
-    val label = listOf(quality, video?.optString("Codec")?.uppercase(), raw.optString("Name"))
+    val label = listOf(quality, video?.optString("Codec")?.uppercase(),
+        bitrate.takeIf { it > 0 }?.let { String.format(java.util.Locale.US, "%.1f Mbps", it / 1_000_000.0) },
+        raw.optString("Name"))
         .filterNot { it.isNullOrBlank() }.distinct().joinToString(" · ")
 }
 
+internal fun itemTypes(category: String, favorites: Boolean) = when (category) {
+    "电影" -> "Movie"
+    "剧集" -> if (favorites) "Series,Episode" else "Series"
+    else -> if (favorites) "Movie,Series,Video,Episode" else "Movie,Series,Video"
+}
+
 class Emby(val session: Session, device: String, val watch: WatchPreferences? = null) {
-    @Volatile var helper: String = ""
+    @Volatile private var relay: HttpUrl? = null
+    var helper: String
+        get() = relay?.toString()?.trimEnd('/').orEmpty()
+        set(value) { relay = value.trimEnd('/').takeIf { it.isNotEmpty() }?.toHttpUrlOrNull() }
     val progress = ProgressSync { event, body ->
         request("/Sessions/Playing$event", body)
     }
     private val root = session.server
     private val origin = root.toHttpUrl()
     private val user = session.user
-    // Add credentials only on requests to the server or the configured LAN helper.
-    val http = OkHttpClient.Builder().followSslRedirects(false)
-        .readTimeout(20, TimeUnit.SECONDS).addNetworkInterceptor { chain ->
+    internal fun shouldAuthenticate(url: HttpUrl): Boolean {
+        if (!origin.isHttps) return false
+        val base = relay
+        if (base != null && url.below(base)) {
+            val endpoint = url.encodedPath.removePrefix(base.encodedPath.trimEnd('/') + "/")
+            if (endpoint == "stream" || endpoint == "proxy") {
+                val target = url.queryParameterValues("url").singleOrNull()?.toHttpUrlOrNull()
+                return target?.below(origin) == true
+            }
+            // A reverse proxy may host the Helper below the Emby root.
+            if (endpoint == "health" || base.below(origin)) return false
+        }
+        return url.below(origin)
+    }
+
+    private val transport = OkHttpClient.Builder().followSslRedirects(false)
+        .readTimeout(20, TimeUnit.SECONDS).build()
+    val http = transport.newBuilder()
+        .addNetworkInterceptor { chain ->
             val request = chain.request()
-            val url = request.url
-            val toOrigin = url.isHttps && url.host == origin.host && url.port == origin.port &&
-                url.encodedPath.startsWith(origin.encodedPath + "/")
-            val relay = helper.toHttpUrlOrNull()
-            val toHelper = relay != null && url.scheme == relay.scheme &&
-                url.host == relay.host && url.port == relay.port
-            if (toOrigin || toHelper) {
-                val builder = request.newBuilder().header("X-Emby-Authorization",
+            val builder = request.newBuilder().removeHeader("X-Emby-Token").removeHeader("X-Emby-Authorization")
+            if (shouldAuthenticate(request.url)) {
+                builder.header("X-Emby-Authorization",
                     "MediaBrowser Client=\"MyEmby\", Device=\"Android TV\", DeviceId=\"$device\", Version=\"${BuildConfig.VERSION_NAME}\"")
                 if (session.token.isNotEmpty()) builder.header("X-Emby-Token", session.token)
-                chain.proceed(builder.build())
-            } else chain.proceed(request)
+            }
+            chain.proceed(builder.build())
         }.build()
     private val api = http.newBuilder().followRedirects(false).build()
 
@@ -125,11 +170,7 @@ class Emby(val session: Session, device: String, val watch: WatchPreferences? = 
     }
     suspend fun items(start: Int, category: String = "全部", parent: String = "",
                       term: String = "", favorites: Boolean = false, byName: Boolean = false): List<Entry> {
-        val types = when (category) {
-            "电影" -> "Movie"
-            "剧集" -> "Series"
-            else -> "Movie,Series,Video"
-        }
+        val types = itemTypes(category, favorites)
         val sort = if (byName) "SortBy=SortName&SortOrder=Ascending" else "SortBy=DateCreated&SortOrder=Descending"
         val query = buildString {
             append("/Users/$user/Items?Recursive=true&StartIndex=$start&Limit=30&IncludeItemTypes=$types&$sort")
@@ -182,7 +223,8 @@ class Emby(val session: Session, device: String, val watch: WatchPreferences? = 
 
     suspend fun testHelper(input: String): String = withContext(Dispatchers.IO) {
         val base = helperRoot(input)
-        val client = http.newBuilder().callTimeout(5, TimeUnit.SECONDS).build()
+        // Even a probe under the Emby root must not use the authentication interceptor.
+        val client = transport.newBuilder().followRedirects(false).callTimeout(5, TimeUnit.SECONDS).build()
         val url = (base + "/health").toHttpUrl().newBuilder()
             .addQueryParameter("server", session.server).build()
         try {
@@ -190,11 +232,7 @@ class Emby(val session: Session, device: String, val watch: WatchPreferences? = 
                 if (!it.isSuccessful) throw Problem("Helper 返回 HTTP ${it.code}")
                 val data = runCatching { JSONObject(it.body?.string().orEmpty()) }.getOrNull()
                     ?: throw Problem("Helper 返回内容无法识别")
-                if (!data.optBoolean("ok")) throw Problem("Helper 状态异常")
-                if (!data.optBoolean("configured")) throw Problem("Helper 未配置 Emby 服务器，请编辑电脑上的 config.json")
-                if (data.has("server_match") && !data.optBoolean("server_match"))
-                    throw Problem("Helper 配置的 Emby 服务器与当前账号不一致")
-                "Helper 连接成功 · v${data.optString("version")}"
+                helperStatus(data)
             }
         } catch (e: Problem) { throw e }
         catch (e: Exception) { throw Problem("无法连接 Helper，请确认电脑已启动服务且在同一局域网") }

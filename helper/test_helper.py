@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 from urllib.parse import quote, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -40,6 +41,8 @@ def _serve_range(handler, data):
     body = data[start:end + 1]
     handler.send_response(status)
     handler.send_header("Content-Type", "video/mp4")
+    if hasattr(handler.server, "etag"):
+        handler.send_header("ETag", handler.server.etag)
     handler.send_header("Accept-Ranges", "bytes")
     handler.send_header("Content-Length", str(len(body)))
     if status == 206:
@@ -75,7 +78,24 @@ class FakeEmbyHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            return _serve_range(self, DATA)
+            status = getattr(self.server, "denied", None)
+            if status:
+                self.send_response(status)
+                if status == 429:
+                    self.send_header("Retry-After", "7")
+                if status == 416:
+                    self.send_header("Content-Range", "bytes */%d" % len(DATA))
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if getattr(self.server, "unknown_length", False):
+                self.send_response(200)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                self.wfile.write(b"stream without a size")
+                return
+            return _serve_range(self, getattr(self.server, "data", DATA))
         if path == "/emby/redirect":
             if self.headers.get("X-Emby-Token") != TOKEN:
                 self.send_response(401)
@@ -220,14 +240,15 @@ class HelperTests(HelperTestBase):
         self.assertEqual(first["headers"]["accept-ranges"], "bytes")
 
         upstream_count = len(self.emby.records)
-        self.assertGreaterEqual(upstream_count, 2)  # probe + stream
+        self.assertEqual(upstream_count, 2)  # probe + stream
         self.assertTrue(all(r["token"] == TOKEN for r in self.emby.records))
 
         url2 = self.emby_root + "/Videos/1/stream.mp4?PlaySessionId=sid2&MediaSourceId=m1&Static=true"
         second = self.fetch(url2, self.auth())
         self.assertEqual(second["status"], 200)
         self.assertEqual(second["body"], DATA)
-        self.assertEqual(len(self.emby.records), upstream_count)
+        self.assertEqual(len(self.emby.records), upstream_count + 1)
+        self.assertEqual(self.emby.records[-1]["range"], "bytes=0-0")
 
         meta_files = list((helper.Path(self.app.config["cache_dir"])).rglob("meta.json"))
         self.assertEqual(len(meta_files), 1)
@@ -235,6 +256,7 @@ class HelperTests(HelperTestBase):
         self.assertNotIn(TOKEN, text)
         self.assertNotIn("sid1", text)
         self.assertNotIn("PlaySessionId", text)
+        self.assertNotIn("url", json.loads(text))
 
         status = self.fetch(raw_path="/health")
         self.assertEqual(status["status"], 200)
@@ -248,6 +270,59 @@ class HelperTests(HelperTestBase):
         self.assertTrue(matched["server_match"])
         mismatch = json.loads(self.fetch(raw_path="/health?server=" + quote("https://other.example/emby", safe=""))["body"])
         self.assertFalse(mismatch["server_match"])
+
+    def test_cached_ranges_and_head_still_require_permission(self):
+        url = self.emby_root + "/Videos/5/stream.mp4?MediaSourceId=m5"
+        first = self.fetch(url, dict(self.auth(), Range="bytes=0-99"))
+        self.assertEqual(first["body"], DATA[:100])
+        previous = self.app.cache.stats()
+        for method, requested in (("GET", "bytes=0-49"), ("GET", "bytes=50-150"),
+                                  ("GET", "bytes=300-"), ("HEAD", "bytes=0-99")):
+            with self.subTest(method=method, requested=requested):
+                count = len(self.emby.records)
+                denied = self.fetch(url, {"Range": requested}, method)
+                self.assertEqual(denied["status"], 401)
+                self.assertNotIn("content-range", denied["headers"])
+                self.assertNotIn("accept-ranges", denied["headers"])
+                self.assertEqual(len(self.emby.records), count + 1)
+                self.assertEqual(self.emby.records[-1]["range"], "bytes=0-0")
+                self.assertEqual(self.app.cache.stats(), previous)
+
+    def test_revoked_or_limited_session_cannot_use_full_cache(self):
+        url = self.emby_root + "/Videos/6/stream.mp4?MediaSourceId=m6"
+        self.assertEqual(self.fetch(url, self.auth())["body"], DATA)
+        for status in (401, 403, 429, 416):
+            with self.subTest(status=status):
+                self.emby.denied = status
+                result = self.fetch(raw_path="/proxy?url=" + quote(url, safe=""), headers=self.auth())
+                self.assertEqual(result["status"], status)
+                self.assertEqual(result["headers"]["content-type"], "application/json; charset=utf-8")
+                if status == 429:
+                    self.assertEqual(result["headers"]["retry-after"], "7")
+                if status == 416:
+                    self.assertEqual(result["headers"]["content-range"], "bytes */%d" % len(DATA))
+
+    def test_unreachable_upstream_never_exposes_cache_or_logs_credentials(self):
+        url = self.emby_root + "/Videos/8/stream.mp4?token=" + TOKEN
+        messages = []
+        self.app.log = messages.append
+        self.assertEqual(self.fetch(url, self.auth())["body"], DATA)
+        with patch.object(helper, "open_upstream", side_effect=OSError(url)):
+            failed = self.fetch(url, self.auth())
+        self.assertEqual(failed["status"], 502)
+        self.assertNotIn(TOKEN, failed["body"].decode("utf-8"))
+        self.assertNotIn(TOKEN, "\n".join(messages))
+
+    def test_changed_media_invalidates_cached_ranges(self):
+        url = self.emby_root + "/Videos/7/stream.mp4"
+        self.emby.data = b"old data"
+        self.emby.etag = '"v1"'
+        self.assertEqual(self.fetch(url, self.auth())["body"], b"old data")
+        self.emby.data = b"new data"
+        self.emby.etag = '"v2"'
+        self.assertEqual(self.fetch(url, self.auth())["body"], b"new data")
+        self.emby.data = b"short"
+        self.assertEqual(self.fetch(url, self.auth())["body"], b"short")
 
     def test_partial_ranges_seek_and_fill(self):
         url = self.emby_root + "/Videos/2/stream.mp4?Static=true&MediaSourceId=m2"
@@ -279,14 +354,27 @@ class HelperTests(HelperTestBase):
         ranges = [r["range"] for r in self.emby.records if r["path"].endswith("2/stream.mp4")]
         self.assertIn("bytes=1000000-1000999", ranges)
         self.assertIn("bytes=2000000-2000999", ranges)
-        self.assertIn("bytes=500000-1500999", ranges)
+        self.assertIn("bytes=500000-999999", ranges)
+        self.assertIn("bytes=1001000-1500999", ranges)
+        self.assertNotIn("bytes=500000-1500999", ranges)
         self.assertIn("bytes=0-0", ranges)
+
+    def test_unknown_length_finishes_at_eof(self):
+        self.emby.unknown_length = True
+        url = self.emby_root + "/Videos/9/stream.mp4"
+        result = self.fetch(url, self.auth())
+        self.assertEqual(result["status"], 200)
+        self.assertEqual(result["body"], b"stream without a size")
+        self.assertNotIn("accept-ranges", result["headers"])
+        self.assertEqual([r["range"] for r in self.emby.records], ["bytes=0-0", "bytes=0-"])
+        self.assertEqual(self.app.cache.stats()["cached_bytes"], 0)
 
     def test_auth_and_status_passthrough(self):
         url = self.emby_root + "/Videos/3/stream.mp4?Static=true&MediaSourceId=m3"
         denied = self.fetch(url)
         self.assertEqual(denied["status"], 401)
         self.assertEqual(len(self.emby.records), 1)
+        self.assertEqual(self.app.cache.stats()["entries"], 0)
 
         forbidden = self.fetch(self.emby_root + "/forbidden", self.auth())
         self.assertEqual(forbidden["status"], 403)
@@ -316,7 +404,12 @@ class HelperTests(HelperTestBase):
         second = self.fetch(url, self.auth())
         self.assertEqual(second["status"], 200)
         self.assertEqual(second["body"], DATA)
-        self.assertEqual(len(self.cdn.records), cdn_count)
+        self.assertEqual(len(self.cdn.records), cdn_count + 1)
+        self.assertEqual(self.cdn.records[-1]["range"], "bytes=0-0")
+        self.assertIsNone(self.cdn.records[-1]["token"])
+        self.assertIsNone(self.cdn.records[-1]["auth"])
+        self.assertEqual(self.fetch(url)["status"], 401)
+        self.assertEqual(len(self.cdn.records), cdn_count + 1)
 
     def test_rejects_foreign_and_missing_url(self):
         foreign = self.fetch(self.cdn_root + "/cdn/file.mp4", self.auth())

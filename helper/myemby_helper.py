@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 CHUNK_SIZE = 4 * 1024 * 1024
 IO_CHUNK = 256 * 1024
 MAX_REDIRECTS = 5
@@ -73,11 +73,10 @@ class RangeNotSatisfiable(Exception):
 
 
 class UpstreamStatus(Exception):
-    def __init__(self, status, headers=None, body=b""):
+    def __init__(self, status, headers=None):
         super().__init__("upstream HTTP %s" % status)
         self.status = status
         self.headers = headers or {}
-        self.body = body
 
 
 def parse_content_range(value):
@@ -244,7 +243,7 @@ def open_upstream(upstream, url, start, end, auth, connect_timeout, read_timeout
 
 
 def probe_total(upstream, url, auth, connect_timeout, read_timeout):
-    """Asks for the first byte to learn size and response metadata."""
+    """Authorize this request and read current metadata with a single ranged GET."""
     conn, resp, _ = open_upstream(upstream, url, 0, 0, auth, connect_timeout, read_timeout)
     try:
         status = resp.status
@@ -259,20 +258,14 @@ def probe_total(upstream, url, auth, connect_timeout, read_timeout):
         elif status == 200:
             length = resp.getheader("Content-Length")
             total = int(length) if length and length.isdigit() else None
-        elif status == 416:
-            parsed = parse_content_range(resp.getheader("Content-Range"))
-            total = parsed[2] if parsed else None
-            if total is None:
-                raise UpstreamStatus(416)
         else:
-            body = b""
-            try:
-                body = resp.read(4096)
-            except Exception:
-                pass
-            raise UpstreamStatus(status, {
-                "Retry-After": resp.getheader("Retry-After") or "",
-            }, body)
+            # An error (even a 416 with a known size) cannot authorize a cache hit.
+            extra = {"Retry-After": resp.getheader("Retry-After") or ""}
+            if status == 416:
+                parsed = parse_content_range(resp.getheader("Content-Range"))
+                if parsed and parsed[2] is not None:
+                    extra["Content-Range"] = "bytes */%d" % parsed[2]
+            raise UpstreamStatus(status, extra)
         return total, headers
     finally:
         try:
@@ -287,7 +280,6 @@ class CacheEntry:
         self.key = key
         self.dir = directory
         self.lock = threading.RLock()
-        self.url = meta.get("url", "")
         self.total = meta.get("total")
         self.content_type = meta.get("content_type") or "application/octet-stream"
         self.etag = meta.get("etag") or ""
@@ -303,8 +295,16 @@ class CacheEntry:
         with self.lock:
             return sum(end - start for start, end in self.ranges)
 
-    def touch(self):
+    def refresh(self, total, info):
         with self.lock:
+            if (total != self.total or info["ETag"] != self.etag
+                    or info["Last-Modified"] != self.last_modified
+                    or info["Content-Type"] != self.content_type):
+                self.ranges.clear()
+            self.total = total
+            self.content_type = info["Content-Type"]
+            self.etag = info["ETag"]
+            self.last_modified = info["Last-Modified"]
             self.last_access = time.time()
             self._dirty = True
 
@@ -322,14 +322,17 @@ class CacheEntry:
             self.ranges = merged
             self._dirty = True
 
-    def cached_end(self, pos):
+    def span(self, pos, limit):
+        """Return (cached, exclusive end) for the next uninterrupted span."""
+        if limit is None:
+            return False, None
         with self.lock:
             for start, end in self.ranges:
                 if start <= pos < end:
-                    return end
+                    return True, min(end, limit)
                 if start > pos:
-                    break
-        return None
+                    return False, min(start, limit)
+        return False, limit
 
     def chunk_path(self, index):
         return self.dir / ("%08d.part" % index)
@@ -371,7 +374,6 @@ class CacheEntry:
         with self.lock:
             return {
                 "key": self.key,
-                "url": self.url,
                 "total": self.total,
                 "content_type": self.content_type,
                 "etag": self.etag,
@@ -433,12 +435,11 @@ class CacheStore:
             self.entries[key] = CacheEntry(key, directory, meta)
         self.evict()
 
-    def get_or_create(self, key, url):
+    def get_or_create(self, key):
         with self.lock:
             entry = self.entries.get(key)
             if entry is None:
-                entry = CacheEntry(key, self.root / key,
-                                   {"key": key, "url": url, "created": time.time()})
+                entry = CacheEntry(key, self.root / key, {"key": key, "created": time.time()})
                 entry.dir.mkdir(parents=True, exist_ok=True)
                 self.entries[key] = entry
                 entry.save(force=True)
@@ -568,10 +569,7 @@ class HelperHandler(BaseHTTPRequestHandler):
 
     def _forward_status(self, exc, head_only):
         status = exc.status if 400 <= exc.status <= 599 else 502
-        extra = {}
-        if exc.headers.get("Retry-After"):
-            extra["Retry-After"] = exc.headers["Retry-After"]
-        self._send_json(status, {"error": "上游返回 HTTP %s" % exc.status}, head_only, extra)
+        self._send_json(status, {"error": "上游返回 HTTP %s" % exc.status}, head_only, exc.headers)
 
     def _handle_stream(self, head_only):
         app = self.server.app
@@ -587,9 +585,19 @@ class HelperHandler(BaseHTTPRequestHandler):
             return self._send_json(403, {"error": "url 不在已配置的服务器范围内"}, head_only)
 
         auth = _collect_auth(self.headers)
-        canonical = canonical_url(raw)
         key = cache_key(raw)
-        label = urlsplit(canonical).path
+        label = key[:12]
+        # Cache keys intentionally span sessions. Check access before even touching
+        # the cache or cancelling the previous stream for this key.
+        try:
+            total, info = probe_total(app.upstream, raw, auth,
+                                      app.config["connect_timeout"], app.config["read_timeout"])
+        except UpstreamStatus as exc:
+            return self._forward_status(exc, head_only)
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            app.log("probe failed %s: %s" % (label, type(exc).__name__))
+            return self._send_json(502, {"error": "上游连接失败"}, head_only)
+
         cancel = threading.Event()
         with app.active_lock:
             previous = app.active_requests.get(key)
@@ -597,14 +605,14 @@ class HelperHandler(BaseHTTPRequestHandler):
                 previous.set()
             app.active_requests[key] = cancel
         app.cache.begin(key)
-        entry = app.cache.get_or_create(key, canonical)
-        entry.touch()
+        entry = app.cache.get_or_create(key)
+        entry.refresh(total, info)
         try:
             self._serve_stream(app, entry, raw, auth, cancel, head_only, label)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
         except Exception as exc:
-            app.log("stream error %s: %s: %s" % (label, type(exc).__name__, exc))
+            app.log("stream error %s: %s" % (label, type(exc).__name__))
             if not self._headers_sent:
                 try:
                     self._send_json(502, {"error": "上游连接失败"}, head_only)
@@ -627,27 +635,6 @@ class HelperHandler(BaseHTTPRequestHandler):
     def _serve_stream(self, app, entry, raw, auth, cancel, head_only, label):
         cfg = app.config
         total = entry.total
-        if total is None:
-            try:
-                total, info = probe_total(app.upstream, raw, auth,
-                                          cfg["connect_timeout"], cfg["read_timeout"])
-            except UpstreamStatus as exc:
-                return self._forward_status(exc, head_only)
-            except (OSError, http.client.HTTPException) as exc:
-                app.log("probe failed %s: %s: %s" % (label, type(exc).__name__, exc))
-                return self._send_json(502, {"error": "上游连接失败"}, head_only)
-            with entry.lock:
-                entry.total = total
-                if info["Content-Type"]:
-                    entry.content_type = info["Content-Type"]
-                if info["ETag"]:
-                    entry.etag = info["ETag"]
-                if info["Last-Modified"]:
-                    entry.last_modified = info["Last-Modified"]
-                entry._dirty = True
-            entry.save(force=True)
-            total = entry.total
-
         range_header = self.headers.get("Range")
         if range_header:
             try:
@@ -685,8 +672,8 @@ class HelperHandler(BaseHTTPRequestHandler):
         self._headers_sent = True
         self.send_response(status)
         self.send_header("Content-Type", entry.content_type or "application/octet-stream")
-        self.send_header("Accept-Ranges", "bytes")
         if length is not None:
+            self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Length", str(length))
             if status == 206:
                 self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, total))
@@ -703,9 +690,8 @@ class HelperHandler(BaseHTTPRequestHandler):
         served_from_cache = 0
         served_from_upstream = 0
         while (limit is None or pos < limit) and not cancel.is_set():
-            cached_end = entry.cached_end(pos)
-            if cached_end is not None:
-                stop = cached_end if limit is None else min(cached_end, limit)
+            cached, stop = entry.span(pos, limit)
+            if cached:
                 take = min(IO_CHUNK, stop - pos)
                 data = entry.read(pos, take)
                 if not data:
@@ -714,7 +700,8 @@ class HelperHandler(BaseHTTPRequestHandler):
                 pos += len(data)
                 served_from_cache += len(data)
                 continue
-            fetch_end = None if limit is None else limit - 1
+            fetch_start = pos
+            fetch_end = None if stop is None else stop - 1
             conn = None
             try:
                 conn, resp, _ = open_upstream(app.upstream, raw, pos, fetch_end, auth,
@@ -746,15 +733,18 @@ class HelperHandler(BaseHTTPRequestHandler):
                     if not chunk:
                         break
                     skip -= len(chunk)
-                while (limit is None or pos < limit) and not cancel.is_set():
-                    want = IO_CHUNK if limit is None else min(IO_CHUNK, limit - pos)
+                while (stop is None or pos < stop) and not cancel.is_set():
+                    want = IO_CHUNK if stop is None else min(IO_CHUNK, stop - pos)
                     chunk = _read_some(resp, want)
                     if not chunk:
                         break
-                    if limit is not None and pos + len(chunk) > limit:
-                        chunk = chunk[:limit - pos]
-                    entry.write(pos, chunk)
-                    entry.add_range(pos, pos + len(chunk))
+                    # A newer request may have invalidated these bytes while we read.
+                    with entry.lock:
+                        if cancel.is_set():
+                            break
+                        if stop is not None:
+                            entry.write(pos, chunk)
+                            entry.add_range(pos, pos + len(chunk))
                     self.wfile.write(chunk)
                     pos += len(chunk)
                     served_from_upstream += len(chunk)
@@ -765,9 +755,15 @@ class HelperHandler(BaseHTTPRequestHandler):
             finally:
                 if conn is not None:
                     try:
+                        resp.close()
                         conn.close()
                     except Exception:
                         pass
+            # Unknown-size streams end at EOF. A short response must not cause an endless retry.
+            if stop is None or pos == fetch_start:
+                break
+        if limit is not None and pos < limit:
+            self.close_connection = True
         entry.save()
         app.log("stream %s %d-%s cache=%dB upstream=%dB" % (
             label, start, "?" if end is None else end, served_from_cache, served_from_upstream))
@@ -865,7 +861,8 @@ def main(argv=None):
     port = server.server_address[1]
     print("MyEmby Helper %s" % VERSION, flush=True)
     print("配置文件: %s" % Path(args.config).resolve(), flush=True)
-    print("Emby 服务器: %s" % (config.get("server") or "未配置，请编辑 config.json 填写 server"), flush=True)
+    print("Emby 服务器: %s" % (app.upstream.host if app.upstream.configured
+                              else "未配置，请编辑 config.json 填写 server"), flush=True)
     stats = app.cache.stats()
     print("缓存目录: %s (上限 %.1f GB, 已有 %.1f MB)" % (
         config["cache_dir"], stats["limit_bytes"] / 1024 ** 3, stats["cached_bytes"] / 1024 ** 2), flush=True)
