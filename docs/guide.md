@@ -1,11 +1,11 @@
 # MyEmby TV 使用指南
 
-[返回首页](../README.md) · [下载 v0.4.1 APK](https://github.com/Fineyx/MyEmby/releases/download/v0.4.1/MyEmby-TV-0.4.1-debug.apk)
+[返回首页](../README.md) · [下载 v0.4.2 APK](https://github.com/Fineyx/MyEmby/releases/download/v0.4.2/MyEmby-TV-0.4.2-debug.apk)
 
 ## 安装与更新
 
 1. 确认设备系统为 Android 6.0 或更高版本，且允许安装第三方 APK。
-2. 从 [Releases](https://github.com/Fineyx/MyEmby/releases/tag/v0.4.1) 下载 `MyEmby-TV-0.4.1-debug.apk`。页面上的 Source code 压缩包用于开发。
+2. 从 [Releases](https://github.com/Fineyx/MyEmby/releases/tag/v0.4.2) 下载 `MyEmby-TV-0.4.2-debug.apk`。页面上的 Source code 压缩包用于开发。
 3. 将 APK 复制到 U 盘并接入设备。通过设备支持的文件管理器打开 APK，按系统提示安装。不同固件的入口可能不同。
 4. 升级时优先覆盖安装。若提示签名冲突，先确认安装包来源。卸载会清除本机登录状态。
 

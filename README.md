@@ -2,7 +2,7 @@
 
 用遥控器浏览 Emby 媒体库、选集和原画直放。默认从最清晰的片源开始播放（4K 优先）。支持外语自动选择中文字幕、实时网速显示、断点续播、自动连播、播放中选集、按剧集记忆播放偏好、网络异常自动重连与链接刷新、解码失败推荐兼容版本、按码率智能缓冲和播放诊断，并可通过电脑 Helper 在局域网缓存转发原画。
 
-**[下载 Android TV 测试版 APK（13.25 MiB）](https://github.com/Fineyx/MyEmby/releases/download/v0.4.1/MyEmby-TV-0.4.1-debug.apk)** · [发布说明](https://github.com/Fineyx/MyEmby/releases/tag/v0.4.1) · [使用指南](docs/guide.md)
+**[下载 Android TV 测试版 APK（13.25 MiB）](https://github.com/Fineyx/MyEmby/releases/download/v0.4.2/MyEmby-TV-0.4.2-debug.apk)** · [发布说明](https://github.com/Fineyx/MyEmby/releases/tag/v0.4.2) · [使用指南](docs/guide.md)
 
 适用于 Android 6.0 及以上。需要自备可用的 Emby 账号和 HTTPS 服务器。当前为调试签名测试版。
 
