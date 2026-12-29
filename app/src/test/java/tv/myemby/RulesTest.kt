@@ -1,0 +1,50 @@
+package tv.myemby
+
+import org.junit.Assert.*
+import org.junit.Test
+import org.json.JSONObject
+
+class RulesTest {
+    @Test fun progressAndDirectStream() {
+        val item = Entry(JSONObject("""{"Id":"movie","UserData":{"PlaybackPositionTicks":36000000000}}"""))
+        val source = Source(JSONObject("""{"Id":"source","Container":"mkv"}"""), item, "play")
+        val body = source.progress(item.resume, true)
+        assertEquals(3600000L, item.resume)
+        assertEquals(36000000000L, body.getLong("PositionTicks"))
+        assertEquals(0L, source.progress(-1, false).getLong("PositionTicks"))
+        assertTrue(body.getBoolean("IsPaused"))
+        assertEquals("DirectPlay", body.getString("PlayMethod"))
+        assertEquals("play", body.getString("PlaySessionId"))
+        assertEquals("source", body.getString("MediaSourceId"))
+        val api = Emby(Session("https://example.org/emby", "user", "private-token"), "test")
+        assertEquals("https://example.org/emby/Videos/movie/stream.mkv?Static=true&MediaSourceId=source&PlaySessionId=play",
+            api.stream(source))
+    }
+
+    @Test fun httpsAndSubpaths() {
+        assertEquals("https://example.org/media/emby", serverRoot("https://example.org:443/media/emby/"))
+        assertEquals("https://example.org/emby", serverRoot("https://example.org"))
+        for (invalid in listOf("http://example.org", "https://user:pass@example.org", "https://example.org/?token=a", "bad"))
+            assertThrows(Problem::class.java) { serverRoot(invalid) }
+    }
+
+    @Test fun preferCompleteSimplified() {
+        val tracks = listOf(Language("zh-Hant"), Language("chi", "简体", true), Language("zh-CN"))
+        assertEquals(2, chineseTrack(Language("eng"), tracks))
+        assertEquals(0, chineseTrack(Language("ja"), tracks.take(2)))
+    }
+
+    @Test fun audioAndUnknownFallback() {
+        val tracks = listOf(Language("en"), Language("chi"))
+        assertNull(chineseTrack(Language("cmn"), tracks))
+        assertNull(chineseTrack(Language("und", "国语"), tracks))
+        assertEquals(1, chineseTrack(Language("und"), tracks))
+        assertNull(chineseTrack(Language("eng"), tracks.take(1)))
+    }
+
+    @Test fun transferUnits() {
+        assertEquals("↓ 3.80 MB/s", speedLabel(7600000, 2000))
+        assertEquals("↓ 512 KB/s", speedLabel(512000, 1000))
+        assertEquals("↓ 0 KB/s", speedLabel(0, 0))
+    }
+}
