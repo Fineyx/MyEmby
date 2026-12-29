@@ -6,6 +6,18 @@
 
 适用于 Android 6.0 及以上。需要自备可用的 Emby 账号和 HTTPS 服务器。当前为调试签名测试版。
 
+## 界面预览
+
+以下为设计效果图，部分功能与当前测试版有差异。
+
+![首页设计效果图](docs/images/home-v1.png)
+
+| 媒体库 | 影片详情 |
+| :---: | :---: |
+| ![媒体库海报墙](docs/images/library-v1.png) | ![影片详情与版本选择](docs/images/details-v1.png) |
+| **剧集选择** | **播放控制** |
+| ![选季与选集](docs/images/episodes-v1.png) | ![播放控制栏与实时网速](docs/images/player-v2.png) |
+
 ## 测试范围
 
 模拟器已验证登录、剧集浏览、1080p H.264 直放和中文字幕切换。测试的 4K HEVC 片源超出模拟器解码能力。极米 NEW Z6X 真机兼容性尚待验证。
