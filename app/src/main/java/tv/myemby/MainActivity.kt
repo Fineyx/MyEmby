@@ -94,7 +94,7 @@ fun Action(label: String, modifier: Modifier = Modifier, active: Boolean = false
 
 @Composable
 private fun Login(store: SessionStore, onLogin: (Session) -> Unit) {
-    var server by remember { mutableStateOf("https://yuchu.tv") }
+    var server by remember { mutableStateOf("") }
     var user by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
@@ -122,7 +122,8 @@ private fun Login(store: SessionStore, onLogin: (Session) -> Unit) {
         Column(Modifier.weight(1.25f).verticalScroll(rememberScrollState()).padding(vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedTextField(server, { server = it }, field, singleLine = true,
-                label = { Text("服务器地址", color = Color.White) })
+                label = { Text("服务器地址", color = Color.White) },
+                placeholder = { Text("https://media.example.com", color = Dim) })
             OutlinedTextField(user, { user = it }, field.focusRequester(focus),
                 singleLine = true, label = { Text("用户名", color = Color.White) })
             OutlinedTextField(password, { password = it }, field, singleLine = true,

@@ -10,7 +10,7 @@
 
 需要 Windows 和 Python 3.9 及以上（本机已安装 Python 3.11）。
 
-1. 打开 `config.json`，确认 `server` 是 Emby 根地址，例如 `https://yuchu.tv/emby`。本机已预填。
+1. 复制 `config.example.json` 为 `config.json`，把 `server` 改为你的 Emby 根地址，例如 `https://media.example.com/emby`。
 2. 双击 `start-helper.bat`。首次启动若弹出 Windows 防火墙提示，勾选「专用网络」并允许。
 3. 控制台会显示电视端使用的地址，例如 `http://192.168.1.20:8099`。保持窗口开启即可。
 4. 手机或电脑浏览器打开该地址，看到 `{"ok":true,...}` 说明服务正常。
