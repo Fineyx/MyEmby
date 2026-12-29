@@ -174,6 +174,8 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
     val stack = remember { mutableStateListOf(Page("首页")) }
     val page = stack.last()
     var playback by remember { mutableStateOf<Pair<Source, Long>?>(null) }
+    var playToken by remember { mutableIntStateOf(0) }
+    var playAttempt by remember { mutableIntStateOf(0) }
     var settings by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf(false) }
     var helperInput by remember { mutableStateOf("") }
@@ -184,7 +186,11 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
     fun open(item: Entry) {
         stack.add(Page(if (item.type == "Series") "选集" else "详情", item))
     }
-    fun play(source: Source, ms: Long) { playback = source to ms }
+    fun play(source: Source, ms: Long, attempt: Int = 0) {
+        playback = source to ms
+        playAttempt = attempt
+        playToken++
+    }
     BackHandler(stack.size > 1 && playback == null) { back() }
     LaunchedEffect(settings) {
         if (settings) {
@@ -196,10 +202,10 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
     }
     val playing = playback
     if (playing != null) {
-        key(playing.first.item.id) {
-            MoviePlayer(api, playing.first, playing.second, { next ->
-                if (page.mode == "详情") stack[stack.lastIndex] = Page("详情", next.item)
-                play(next, next.item.resume)
+        key(playing.first.item.id, playing.first.id, playing.first.playId, playToken) {
+            MoviePlayer(api, playing.first, playing.second, playAttempt, { next, startAt, attempt ->
+                if (page.mode == "详情" && page.parent?.id != next.item.id) stack[stack.lastIndex] = Page("详情", next.item)
+                play(next, startAt, attempt)
             }) {
                 stack.first().loaded = false
                 playback = null

@@ -16,6 +16,7 @@ import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.foundation.Canvas
 import androidx.compose.ui.geometry.Offset
@@ -44,7 +45,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.*
 import androidx.media3.datasource.*
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import androidx.tv.material3.Text
@@ -60,6 +63,15 @@ private class Meter : TransferListener {
     override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, count: Int) {
         if (isNetwork) bytes.addAndGet(count.toLong())
     }
+}
+
+private fun httpStatus(error: Throwable): Int {
+    var e: Throwable? = error
+    while (e != null) {
+        if (e is HttpDataSource.InvalidResponseCodeException) return e.responseCode
+        e = e.cause
+    }
+    return 0
 }
 
 private fun externalSubs(api: Emby, s: Source) = s.streams.mapNotNull { track ->
@@ -87,7 +99,8 @@ private fun Tracks.available(type: Int) = all(type).filter { it.group.isTrackSup
 private fun Source.subtitleOrder() = subtitles.indices.sortedBy { subtitles[it].optBoolean("IsExternal") }
 
 @Composable
-fun MoviePlayer(api: Emby, source: Source, start: Long, change: (Source) -> Unit, close: () -> Unit) {
+fun MoviePlayer(api: Emby, source: Source, start: Long, attempt: Int = 0,
+                change: (Source, Long, Int) -> Unit, close: () -> Unit) {
     val context = LocalContext.current
     val preferences = requireNotNull(api.watch)
     val item = source.item
@@ -100,7 +113,11 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, change: (Source) -> Unit
     val meter = remember { Meter() }
     val player = remember {
         val factory = OkHttpDataSource.Factory(api.http).setTransferListener(meter)
-        ExoPlayer.Builder(context).setMediaSourceFactory(DefaultMediaSourceFactory(factory)).build().apply {
+        val buffer = bufferPlan(source.video?.optLong("BitRate") ?: 0L)
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(buffer.first, buffer.second, 2_000, 4_000).build()
+        ExoPlayer.Builder(context).setMediaSourceFactory(DefaultMediaSourceFactory(factory))
+            .setLoadControl(loadControl).build().apply {
             setAudioAttributes(AudioAttributes.DEFAULT, true)
             setHandleAudioBecomingNoisy(true)
             setPlaybackSpeed(preferences.speed(item))
@@ -123,6 +140,16 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, change: (Source) -> Unit
     var cancelled by remember { mutableStateOf(false) }
     var nearEnd by remember { mutableStateOf(false) }
     var retry by remember { mutableIntStateOf(0) }
+    var retryCount by remember { mutableIntStateOf(attempt) }
+    var retryTrigger by remember { mutableIntStateOf(0) }
+    var retryCode by remember { mutableIntStateOf(0) }
+    var retryStatus by remember { mutableIntStateOf(0) }
+    var retryNote by remember { mutableStateOf("") }
+    var failureCode by remember { mutableIntStateOf(0) }
+    var alternative by remember { mutableStateOf<Source?>(null) }
+    var altLoading by remember { mutableStateOf(false) }
+    var videoDecoder by remember { mutableStateOf("") }
+    var audioDecoder by remember { mutableStateOf("") }
     fun resume() {
         picker = false
         switching = null
@@ -157,9 +184,44 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, change: (Source) -> Unit
             val sources = api.sources(fresh)
             val match = sources.find { it.quality == source.quality && it.video?.optString("Codec") == source.video?.optString("Codec") }
             ensureActive()
-            change(match ?: sources.first())
+            change(match ?: sources.first(), target.resume, 0)
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { switchError = e.hint() }
+    }
+    LaunchedEffect(retryTrigger) {
+        if (retryTrigger == 0) return@LaunchedEffect
+        delay(1000L shl (retryCount - 1))
+        try {
+            if (retryStatus in setOf(401, 403, 404, 410) || retryCode == 2004) {
+                val fresh = api.detail(item.id)
+                val sources = api.sources(fresh)
+                val next = sources.find { it.id == source.id }
+                    ?: sources.find { it.quality == source.quality && it.video?.optString("Codec") == source.video?.optString("Codec") }
+                    ?: sources.first()
+                retryNote = ""
+                change(next, player.currentPosition, retryCount)
+            } else {
+                player.prepare()
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            retryCount = 0
+            retryTrigger = 0
+            retryNote = ""
+            failureCode = 0
+            failure = "读取视频失败，请检查网络或重新进入详情页"
+        }
+    }
+    LaunchedEffect(failureCode) {
+        if (failureCode !in 4001..4999) return@LaunchedEffect
+        altLoading = true
+        try {
+            val fresh = api.detail(item.id)
+            val sources = api.sources(fresh)
+            alternative = recommendSource(sources, source)
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { alternative = null }
+        finally { altLoading = false }
     }
 
     DisposableEffect(player) {
@@ -220,6 +282,11 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, change: (Source) -> Unit
             }
             override fun onPlaybackStateChanged(state: Int) {
                 waiting = state == Player.STATE_BUFFERING
+                if (state == Player.STATE_READY) {
+                    retryCount = 0
+                    retryTrigger = 0
+                    retryNote = ""
+                }
                 if (state == Player.STATE_READY && !started) {
                     started = true
                     report("")
@@ -240,6 +307,16 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, change: (Source) -> Unit
             }
             override fun onPlayerError(error: PlaybackException) {
                 waiting = false
+                if (error.errorCode in 2000..2999 && retryCount < 3) {
+                    retryCount++
+                    retryTrigger++
+                    retryCode = error.errorCode
+                    retryStatus = httpStatus(error)
+                    retryNote = "网络异常，正在重连（$retryCount/3）…"
+                    return
+                }
+                retryNote = ""
+                failureCode = error.errorCode
                 failure = when (error.errorCode) {
                     in 4001..4999 -> "设备无法解码这个版本，请尝试较低分辨率或 H.264 版本"
                     in 2000..2999 -> "读取视频失败，请检查网络或重新进入详情页"
@@ -247,11 +324,22 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, change: (Source) -> Unit
                 } + " · ${error.errorCode}"
             }
         }
+        val analytics = object : AnalyticsListener {
+            override fun onVideoDecoderInitialized(eventTime: AnalyticsListener.EventTime, decoderName: String,
+                                                   initializedTimestampMs: Long) {
+                videoDecoder = decoderName
+            }
+            override fun onAudioDecoderInitialized(eventTime: AnalyticsListener.EventTime, decoderName: String,
+                                                   initializedTimestampMs: Long) {
+                audioDecoder = decoderName
+            }
+        }
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) player.pause()
         }
         lifecycle.addObserver(observer)
         player.addListener(listener)
+        player.addAnalyticsListener(analytics)
         player.prepare()
         player.play()
         val timer = CoroutineScope(Dispatchers.Main).launch {
@@ -274,6 +362,7 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, change: (Source) -> Unit
             timer.cancel()
             lifecycle.removeObserver(observer)
             player.removeListener(listener)
+            player.removeAnalyticsListener(analytics)
             report("/Stopped")
             view?.player = null
             player.release()
@@ -293,7 +382,8 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, change: (Source) -> Unit
             }
         }, modifier = Modifier.fillMaxSize())
         if (failure.isEmpty()) {
-            Controls(player, view, source, speed, waiting, preferences, autoplay, api.helper.isNotEmpty(), {
+            Controls(player, view, source, speed, waiting, preferences, autoplay, api.helper.isNotEmpty(),
+                videoDecoder, audioDecoder, {
                 autoplay = it
                 preferences.autoplay = it
                 cancelled = false
@@ -305,11 +395,42 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, change: (Source) -> Unit
         } else {
             BackHandler { close() }
             val focus = remember { FocusRequester() }
-            Column(Modifier.align(Alignment.Center).background(Night).padding(20.dp)) {
+            Column(Modifier.align(Alignment.Center).background(Night, TileShape).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(failure, color = Color.White)
-                Action("返回详情", Modifier.focusRequester(focus), click = close)
+                if (altLoading) Text("正在查找兼容版本…", color = Dim, fontSize = 14.sp)
+                alternative?.let { alt ->
+                    TvButton("切换到 ${alt.label}", Modifier.focusRequester(focus), active = true) {
+                        change(alt, player.currentPosition, 0)
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TvButton("重试", if (alternative == null) Modifier.focusRequester(focus) else Modifier) {
+                        failure = ""
+                        failureCode = 0
+                        retryCount = 0
+                        retryTrigger = 0
+                        retryNote = "正在重新连接…"
+                        player.prepare()
+                    }
+                    TvButton("返回详情", click = close)
+                }
             }
-            LaunchedEffect(Unit) { focus.requestFocus() }
+            LaunchedEffect(altLoading, alternative) {
+                if (!altLoading) {
+                    withFrameNanos { }
+                    focus.requestFocus()
+                }
+            }
+        }
+        if (retryNote.isNotEmpty() && failure.isEmpty()) {
+            BackHandler { close() }
+            Box(Modifier.align(Alignment.Center).background(Night, TileShape).padding(18.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    CircularProgressIndicator(Modifier.size(22.dp), color = Mint, strokeWidth = 2.dp)
+                    Text(retryNote, color = Color.White)
+                }
+            }
         }
         if (picker && episodes != null) EpisodePicker(episodes, ::choose, ::resume)
         if (countdown > 0 && autoplay && !cancelled && next != null && !picker && switching == null && !ended) {
@@ -360,7 +481,8 @@ private fun ExoPlayer.nextTrack(type: Int, source: Source, preferences: WatchPre
 
 @Composable
 private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed: String, waiting: Boolean,
-                     preferences: WatchPreferences, autoplay: Boolean, viaHelper: Boolean, setAutoplay: (Boolean) -> Unit,
+                     preferences: WatchPreferences, autoplay: Boolean, viaHelper: Boolean,
+                     videoDecoder: String, audioDecoder: String, setAutoplay: (Boolean) -> Unit,
                      pickEpisode: (() -> Unit)?, close: () -> Unit) {
     val focus = remember { FocusRequester() }
     var visible by remember { mutableStateOf(true) }
@@ -373,6 +495,34 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
     var lastKey by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     var settings by remember { mutableStateOf(false) }
     var subtitleSize by remember { mutableIntStateOf(100) }
+    var diag by remember { mutableStateOf("") }
+    LaunchedEffect(settings) {
+        if (!settings) return@LaunchedEffect
+        while (isActive) {
+            val video = player.videoFormat
+            val raw = source.video
+            val width = video?.width?.takeIf { it > 0 } ?: raw?.optInt("Width") ?: 0
+            val height = video?.height?.takeIf { it > 0 } ?: raw?.optInt("Height") ?: 0
+            val codec = video?.codecs?.takeIf { it.isNotBlank() } ?: raw?.optString("Codec").orEmpty()
+            val bitrate = video?.bitrate?.takeIf { it > 0 }?.toLong() ?: raw?.optLong("BitRate") ?: 0L
+            val fps = video?.frameRate?.takeIf { it > 0 } ?: raw?.optDouble("FrameRate", 0.0)?.toFloat() ?: 0f
+            val spec = buildList {
+                if (width > 0 && height > 0) add("${width}×$height")
+                if (codec.isNotBlank()) add(codec.uppercase())
+                if (bitrate > 0) add(String.format(Locale.US, "%.1f Mbps", bitrate / 1_000_000f))
+                if (fps > 0) add(String.format(Locale.US, "%.0f fps", fps))
+            }.joinToString(" · ").ifEmpty { "—" }
+            val counters = player.videoDecoderCounters
+            val decoded = counters?.renderedOutputBufferCount ?: 0
+            val dropped = counters?.droppedBufferCount ?: 0
+            val bufferedSec = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0) / 1000
+            val decoders = listOf(videoDecoder, audioDecoder).filter { it.isNotBlank() }
+                .joinToString(" / ").ifEmpty { "—" }
+            diag = "视频  $spec\n解码  $decoders\n画面  已渲染 $decoded 帧 · 掉帧 $dropped · 缓冲 $bufferedSec 秒\n线路  " +
+                (if (viaHelper) "Helper 缓存转发" else "直连 Emby")
+            delay(1000)
+        }
+    }
     LaunchedEffect(view, visible) {
         view?.subtitleView?.setBottomPaddingFraction(if (visible) .27f else .08f)
     }
@@ -515,7 +665,7 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
                             subtitleSize = when (subtitleSize) { 100 -> 125; 125 -> 150; 150 -> 75; else -> 100 }
                             view?.subtitleView?.setFractionalTextSize(.0533f * subtitleSize / 100)
                         }
-                        Text("已缓冲  ${(buffered - position).coerceAtLeast(0) / 1000} 秒", color = Mint)
+                        if (diag.isNotEmpty()) Text(diag, color = Dim, fontSize = 13.sp, lineHeight = 19.sp)
                     }
                 }, confirmButton = { TvButton("完成") { dismiss() } })
         }

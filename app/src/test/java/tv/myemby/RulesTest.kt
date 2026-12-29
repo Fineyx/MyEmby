@@ -71,4 +71,26 @@ class RulesTest {
         assertEquals("↓ 512 KB/s", speedLabel(512000, 1000))
         assertEquals("↓ 0 KB/s", speedLabel(0, 0))
     }
+
+    @Test fun bufferPlanScalesWithBitrate() {
+        assertEquals(15_000 to 30_000, bufferPlan(25_000_000L))
+        assertEquals(22_500 to 45_000, bufferPlan(10_000_000L))
+        assertEquals(30_000 to 60_000, bufferPlan(4_000_000L))
+        assertEquals(30_000 to 60_000, bufferPlan(0L))
+    }
+
+    @Test fun recommendsCompatibleSource() {
+        fun source(id: String, width: Int, height: Int, codec: String) = Source(JSONObject(
+            """{"Id":"$id","Container":"mkv","MediaStreams":[{"Type":"Video","Width":$width,"Height":$height,"Codec":"$codec"}]}"""),
+            Entry(JSONObject("""{"Id":"movie"}""")), "play")
+        val uhd = source("a", 3840, 2160, "hevc")
+        val fhdHevc = source("b", 1920, 1080, "hevc")
+        val fhdAvc = source("c", 1920, 1080, "h264")
+        val hdAvc = source("d", 1280, 720, "h264")
+        val all = listOf(uhd, fhdHevc, fhdAvc, hdAvc)
+        assertEquals("c", recommendSource(all, uhd)?.id)
+        assertEquals("d", recommendSource(all, fhdAvc)?.id)
+        assertEquals("c", recommendSource(all, fhdHevc)?.id)
+        assertNull(recommendSource(listOf(uhd), uhd))
+    }
 }
