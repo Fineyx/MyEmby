@@ -37,6 +37,12 @@ fun bufferPlan(bitrate: Long): Pair<Int, Int> {
     return (max / 2) to max
 }
 
+fun clearestFirst(sources: List<Source>): List<Source> = sources.sortedWith(
+    compareByDescending<Source> { (it.video?.optInt("Width") ?: 0).toLong() * (it.video?.optInt("Height") ?: 0) }
+        .thenByDescending { it.video?.optLong("BitRate") ?: it.raw.optLong("BitRate") }
+        .thenByDescending { it.height }
+)
+
 fun recommendSource(sources: List<Source>, current: Source): Source? {
     fun score(s: Source): Int {
         val codec = s.video?.optString("Codec").orEmpty().lowercase()

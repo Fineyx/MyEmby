@@ -79,6 +79,18 @@ class RulesTest {
         assertEquals(30_000 to 60_000, bufferPlan(0L))
     }
 
+    @Test fun sourcesSortedClearestFirst() {
+        fun source(id: String, width: Int, height: Int, bitrate: Long) = Source(JSONObject(
+            """{"Id":"$id","Container":"mkv","MediaStreams":[{"Type":"Video","Width":$width,"Height":$height,"Codec":"h264","BitRate":$bitrate}]}"""),
+            Entry(JSONObject("""{"Id":"movie"}""")), "play")
+        val sd = source("sd", 720, 480, 2_000_000L)
+        val fhd = source("fhd", 1920, 1080, 8_000_000L)
+        val uhd = source("uhd", 3840, 1634, 40_000_000L)
+        val fhdHigh = source("fhd-high", 1920, 1080, 12_000_000L)
+        assertEquals(listOf("uhd", "fhd-high", "fhd", "sd"),
+            clearestFirst(listOf(sd, fhd, uhd, fhdHigh)).map { it.id })
+    }
+
     @Test fun recommendsCompatibleSource() {
         fun source(id: String, width: Int, height: Int, codec: String) = Source(JSONObject(
             """{"Id":"$id","Container":"mkv","MediaStreams":[{"Type":"Video","Width":$width,"Height":$height,"Codec":"$codec"}]}"""),

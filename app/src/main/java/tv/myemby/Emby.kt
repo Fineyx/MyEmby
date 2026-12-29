@@ -161,7 +161,7 @@ class Emby(val session: Session, device: String, val watch: WatchPreferences? = 
             val source = Source(it, item, data.optString("PlaySessionId"))
             watch?.restore(source) ?: source
         }
-            .sortedBy { if (it.height in 720..1080 && it.quality != "4K") 0 else 1 }
+            .let(::clearestFirst)
             .ifEmpty { throw Problem("没有可直放的版本，请换一部影片") }
     }
 
