@@ -28,6 +28,23 @@ class RulesTest {
             api.stream(source))
     }
 
+    @Test fun helperRouting() {
+        val item = Entry(JSONObject("""{"Id":"movie"}"""))
+        val source = Source(JSONObject("""{"Id":"source","Container":"mkv"}"""), item, "play")
+        val api = Emby(Session("https://example.org/emby", "user", "private-token"), "test")
+        val direct = "https://example.org/emby/Videos/movie/stream.mkv?Static=true&MediaSourceId=source&PlaySessionId=play"
+        api.helper = "http://192.168.1.20:8099/"
+        assertEquals("http://192.168.1.20:8099/stream?url=" + "https%3A%2F%2Fexample.org%2Femby%2FVideos%2Fmovie%2Fstream.mkv%3FStatic%3Dtrue%26MediaSourceId%3Dsource%26PlaySessionId%3Dplay",
+            api.stream(source))
+        assertEquals("http://192.168.1.20:8099/proxy?url=" + "https%3A%2F%2Fexample.org%2Femby%2FVideos%2Fmovie%2Fsource%2FSubtitles%2F2%2FStream.srt",
+            api.subtitle(source, 2, "srt"))
+        api.helper = ""
+        assertEquals(direct, api.stream(source))
+        assertEquals("http://192.168.1.20:8099", helperRoot(" http://192.168.1.20:8099/ "))
+        for (invalid in listOf("", "ftp://192.168.1.20", "http://user:pass@192.168.1.20:8099", "http://192.168.1.20:8099/?token=a", "bad"))
+            assertThrows(Problem::class.java) { helperRoot(invalid) }
+    }
+
     @Test fun httpsAndSubpaths() {
         assertEquals("https://example.org/media/emby", serverRoot("https://example.org:443/media/emby/"))
         assertEquals("https://example.org/emby", serverRoot("https://example.org"))

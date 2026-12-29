@@ -12,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.AlertDialog
@@ -48,7 +49,6 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import androidx.tv.material3.Text
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
 import java.util.concurrent.atomic.AtomicLong
 import java.util.Locale
 
@@ -80,15 +80,22 @@ private data class Track(val group: Tracks.Group, val index: Int) {
     val language = Language(format.language.orEmpty(), format.label.orEmpty(),
         format.selectionFlags and C.SELECTION_FLAG_FORCED != 0)
 }
-private fun Tracks.available(type: Int) = groups.filter { it.type == type }.flatMap { group ->
-    (0 until group.length).filter { group.isTrackSupported(it) }.map { Track(group, it) }
+private fun Tracks.all(type: Int) = groups.filter { it.type == type }.flatMap { group ->
+    (0 until group.length).map { Track(group, it) }
 }
-
-private data class Progress(val event: String, val ms: Long, val paused: Boolean)
+private fun Tracks.available(type: Int) = all(type).filter { it.group.isTrackSupported(it.index) }
+private fun Source.subtitleOrder() = subtitles.indices.sortedBy { subtitles[it].optBoolean("IsExternal") }
 
 @Composable
-fun MoviePlayer(api: Emby, source: Source, start: Long, close: () -> Unit) {
+fun MoviePlayer(api: Emby, source: Source, start: Long, change: (Source) -> Unit, close: () -> Unit) {
     val context = LocalContext.current
+    val preferences = requireNotNull(api.watch)
+    val item = source.item
+    val episodes = remember {
+        if (item.type == "Episode" && item.series.isNotBlank()) EpisodeList(item,
+            { api.seasons(item.series) }, { season, offset -> api.episodes(item.series, season, offset) })
+        else null
+    }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val meter = remember { Meter() }
     val player = remember {
@@ -96,6 +103,7 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, close: () -> Unit) {
         ExoPlayer.Builder(context).setMediaSourceFactory(DefaultMediaSourceFactory(factory)).build().apply {
             setAudioAttributes(AudioAttributes.DEFAULT, true)
             setHandleAudioBecomingNoisy(true)
+            setPlaybackSpeed(preferences.speed(item))
             setMediaItem(MediaItem.Builder().setUri(api.stream(source))
                 .setSubtitleConfigurations(externalSubs(api, source)).build(), start)
         }
@@ -104,32 +112,84 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, close: () -> Unit) {
     var waiting by remember { mutableStateOf(true) }
     var failure by remember { mutableStateOf("") }
     var view by remember { mutableStateOf<PlayerView?>(null) }
+    var ended by remember { mutableStateOf(false) }
+    var picker by remember { mutableStateOf(false) }
+    var resumeAfter by remember { mutableStateOf(false) }
+    var autoplay by remember { mutableStateOf(preferences.autoplay) }
+    var countdown by remember { mutableIntStateOf(0) }
+    var next by remember { mutableStateOf<Entry?>(null) }
+    var switching by remember { mutableStateOf<Entry?>(null) }
+    var switchError by remember { mutableStateOf("") }
+    var cancelled by remember { mutableStateOf(false) }
+    var nearEnd by remember { mutableStateOf(false) }
+    var retry by remember { mutableIntStateOf(0) }
+    fun resume() {
+        picker = false
+        switching = null
+        switchError = ""
+        if (ended) close()
+        else if (resumeAfter && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) player.play()
+    }
+    fun choose(entry: Entry) {
+        if (!picker) resumeAfter = player.playWhenReady
+        player.pause()
+        picker = false
+        switching = entry
+    }
+    LaunchedEffect(nearEnd, autoplay, cancelled, ended, switching, picker, retry) {
+        if (switching != null || picker) return@LaunchedEffect
+        if (episodes == null || !autoplay || cancelled) {
+            if (ended) close()
+            return@LaunchedEffect
+        }
+        if (nearEnd || ended) {
+            try {
+                next = episodes.next()
+                if (ended) next?.let { choose(it) } ?: close()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { if (ended) switchError = e.hint() }
+        }
+    }
+    LaunchedEffect(switching, retry) {
+        val target = switching ?: return@LaunchedEffect
+        try {
+            val fresh = api.detail(target.id)
+            val sources = api.sources(fresh)
+            val match = sources.find { it.quality == source.quality && it.video?.optString("Codec") == source.video?.optString("Codec") }
+            ensureActive()
+            change(match ?: sources.first())
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { switchError = e.hint() }
+    }
 
     DisposableEffect(player) {
-        // Drain reports in order even when the player leaves composition.
-        val queue = Channel<Progress>(Channel.UNLIMITED)
-        CoroutineScope(Dispatchers.IO).launch {
-            for (p in queue) runCatching { api.report(source, p.event, p.ms, p.paused) }
-                .onFailure { withContext(Dispatchers.Main) {
-                    if (p.event.isEmpty()) Toast.makeText(context, "同步失败，播放进度可能未保存", Toast.LENGTH_SHORT).show()
-                } }
-        }
+        val app = context.applicationContext
         var started = false
         var lastReport = 0L
-        fun report(event: String = "/Progress") {
+        fun report(event: String = "/Progress", reason: String = "") {
             if (started) {
                 lastReport = SystemClock.elapsedRealtime()
-                queue.trySend(Progress(event, player.currentPosition, !player.playWhenReady))
+                val body = source.progress(player.currentPosition, !player.playWhenReady)
+                    .put("PlaybackRate", player.playbackParameters.speed.toDouble())
+                if (reason.isNotEmpty()) body.put("EventName", reason)
+                api.progress.enqueue(event, body) {
+                    android.os.Handler(app.mainLooper).post {
+                        Toast.makeText(app, "同步失败，播放进度可能未保存", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                if (event == "/Stopped") started = false
             }
         }
         val listener = object : Player.Listener {
             var previousAudio: Format? = null
             var audioApplied = false
+            var initialSubtitle = true
             override fun onTracksChanged(tracks: Tracks) {
                 val audioTracks = tracks.available(C.TRACK_TYPE_AUDIO)
                 if (!audioApplied && source.audio != null && audioTracks.isNotEmpty()) {
                     audioApplied = true
-                    val preferred = audioTracks.getOrNull(source.audio)
+                    val preferred = tracks.all(C.TRACK_TYPE_AUDIO).getOrNull(source.audio)
+                        ?.takeIf { it.group.isTrackSupported(it.index) }
                     if (preferred != null && !preferred.group.isTrackSelected(preferred.index)) {
                         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
                             .setOverrideForType(TrackSelectionOverride(preferred.group.mediaTrackGroup, preferred.index)).build()
@@ -141,18 +201,20 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, close: () -> Unit) {
                 if (audio.format == previousAudio) return
                 previousAudio = audio.format
                 val subs = tracks.available(C.TRACK_TYPE_TEXT)
-                val choice = when (val index = source.subtitle) {
+                val setting = if (initialSubtitle) source.subtitle else preferences.restore(source).subtitle
+                initialSubtitle = false
+                val choice = when (val index = setting) {
                     null -> chineseTrack(audio.language, subs.map { it.language })?.let { subs[it] }
                     -1 -> null
                     else -> {
-                        val grouped = source.subtitles.indices.sortedBy { source.subtitles[it].optBoolean("IsExternal") }
-                        subs.getOrNull(grouped.indexOf(index))
+                        tracks.all(C.TRACK_TYPE_TEXT).getOrNull(source.subtitleOrder().indexOf(index))
+                            ?.takeIf { it.group.isTrackSupported(it.index) }
                     }
                 }
                 val params = player.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_TEXT)
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, choice == null)
                 if (choice != null) params.setOverrideForType(TrackSelectionOverride(choice.group.mediaTrackGroup, choice.index))
-                else if (source.subtitle != -1 && (source.subtitle != null || !audio.language.chinese))
+                else if (setting != -1 && (setting != null || !audio.language.chinese))
                     Toast.makeText(context, "未找到匹配的可用字幕", Toast.LENGTH_SHORT).show()
                 player.trackSelectionParameters = params.build()
             }
@@ -162,11 +224,19 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, close: () -> Unit) {
                     started = true
                     report("")
                 }
-                if (state == Player.STATE_ENDED) close()
+                if (state == Player.STATE_ENDED) {
+                    report("/Stopped")
+                    ended = true
+                }
             }
-            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) { report() }
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                report(reason = if (playWhenReady) "Unpause" else "Pause")
+            }
+            override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+                report(reason = "PlaybackRateChange")
+            }
             override fun onPositionDiscontinuity(old: Player.PositionInfo, new: Player.PositionInfo, reason: Int) {
-                if (reason == Player.DISCONTINUITY_REASON_SEEK) report()
+                if (reason == Player.DISCONTINUITY_REASON_SEEK) report(reason = "TimeUpdate")
             }
             override fun onPlayerError(error: PlaybackException) {
                 waiting = false
@@ -191,7 +261,13 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, close: () -> Unit) {
                 val now = SystemClock.elapsedRealtime()
                 speed = speedLabel(meter.bytes.getAndSet(0), now - last)
                 last = now
-                if (player.isPlaying && now - lastReport >= 10000) report()
+                if (player.isPlaying && now - lastReport >= 10000) report(reason = "TimeUpdate")
+                if (episodes != null && player.duration > 0) {
+                    val remaining = player.duration - player.currentPosition
+                    nearEnd = remaining in 1..60000
+                    countdown = if (player.isPlaying && remaining in 1..10000)
+                        ((remaining + 999) / 1000).toInt() else 0
+                }
             }
         }
         onDispose {
@@ -199,7 +275,6 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, close: () -> Unit) {
             lifecycle.removeObserver(observer)
             player.removeListener(listener)
             report("/Stopped")
-            queue.close()
             view?.player = null
             player.release()
         }
@@ -218,7 +293,15 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, close: () -> Unit) {
             }
         }, modifier = Modifier.fillMaxSize())
         if (failure.isEmpty()) {
-            Controls(player, view, source, speed, waiting, close)
+            Controls(player, view, source, speed, waiting, preferences, autoplay, api.helper.isNotEmpty(), {
+                autoplay = it
+                preferences.autoplay = it
+                cancelled = false
+            }, if (episodes == null) null else ({
+                resumeAfter = player.playWhenReady
+                player.pause()
+                picker = true
+            }), close)
         } else {
             BackHandler { close() }
             val focus = remember { FocusRequester() }
@@ -228,6 +311,25 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, close: () -> Unit) {
             }
             LaunchedEffect(Unit) { focus.requestFocus() }
         }
+        if (picker && episodes != null) EpisodePicker(episodes, ::choose, ::resume)
+        if (countdown > 0 && autoplay && !cancelled && next != null && !picker && switching == null && !ended) {
+            BackHandler { cancelled = true }
+            Box(Modifier.align(Alignment.TopEnd).padding(top = 64.dp, end = 24.dp)
+                .background(Night, TileShape).padding(14.dp)) {
+                Text("$countdown 秒后播放  ${next?.label}   ·   返回取消", color = Mint, fontSize = 15.sp)
+            }
+        }
+        if (switchError.isNotBlank()) {
+            AlertDialog(onDismissRequest = ::resume, title = { Text("无法切换剧集", color = Color.White) },
+                text = { Text(switchError, color = Dim) },
+                confirmButton = { TvButton("重试") { switchError = ""; retry++ } },
+                dismissButton = { TvButton("返回", click = ::resume) })
+        } else if (switching != null || ended) {
+            BackHandler { resume() }
+            Box(Modifier.align(Alignment.Center).background(Night, TileShape).padding(18.dp)) {
+                Text(switching?.label ?: "正在检查下一集…", color = Color.White)
+            }
+        }
     }
 }
 
@@ -236,7 +338,7 @@ private fun time(ms: Long): String {
     return String.format(Locale.US, "%d:%02d:%02d", sec / 3600, sec / 60 % 60, sec % 60)
 }
 
-private fun ExoPlayer.nextTrack(type: Int): String {
+private fun ExoPlayer.nextTrack(type: Int, source: Source, preferences: WatchPreferences): String {
     val tracks = currentTracks.available(type)
     if (tracks.isEmpty()) return "没有可用轨道"
     val index = tracks.indexOfFirst { it.group.isTrackSelected(it.index) } + 1
@@ -244,6 +346,11 @@ private fun ExoPlayer.nextTrack(type: Int): String {
     val params = trackSelectionParameters.buildUpon().clearOverridesOfType(type)
         .setTrackTypeDisabled(type, choice == null)
     if (choice != null) params.setOverrideForType(TrackSelectionOverride(choice.group.mediaTrackGroup, choice.index))
+    val ordinal = currentTracks.all(type).indexOf(choice)
+    if (type == C.TRACK_TYPE_AUDIO) {
+        if (ordinal in source.audioTracks.indices) preferences.audio(source, ordinal)
+    } else if (choice == null) preferences.subtitle(source, -1)
+    else source.subtitleOrder().getOrNull(ordinal)?.let { preferences.subtitle(source, it) }
     trackSelectionParameters = params.build()
     return if (choice == null) "字幕已关闭" else {
         val name = choice.format.label ?: choice.format.language ?: "未标注"
@@ -252,7 +359,9 @@ private fun ExoPlayer.nextTrack(type: Int): String {
 }
 
 @Composable
-private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed: String, waiting: Boolean, close: () -> Unit) {
+private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed: String, waiting: Boolean,
+                     preferences: WatchPreferences, autoplay: Boolean, viaHelper: Boolean, setAutoplay: (Boolean) -> Unit,
+                     pickEpisode: (() -> Unit)?, close: () -> Unit) {
     val focus = remember { FocusRequester() }
     var visible by remember { mutableStateOf(true) }
     var selected by remember { mutableIntStateOf(1) }
@@ -291,11 +400,12 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
             0, 2 -> player.seekTo((player.currentPosition + (index - 1) * 10000L)
                 .coerceIn(0, duration.coerceAtLeast(0)))
             1 -> player.playWhenReady = !player.playWhenReady
-            3 -> tip = "音轨  ·  " + player.nextTrack(C.TRACK_TYPE_AUDIO)
-            4 -> tip = "字幕  ·  " + player.nextTrack(C.TRACK_TYPE_TEXT)
+            3 -> tip = "音轨  ·  " + player.nextTrack(C.TRACK_TYPE_AUDIO, source, preferences)
+            4 -> tip = "字幕  ·  " + player.nextTrack(C.TRACK_TYPE_TEXT, source, preferences)
             5 -> {
                 val rate = player.playbackParameters.speed
                 player.setPlaybackSpeed(listOf(1f, 1.25f, 1.5f, 2f).firstOrNull { it > rate } ?: 1f)
+                preferences.speed(source.item, player.playbackParameters.speed)
                 tip = "${player.playbackParameters.speed} ×"
             }
             6 -> {
@@ -306,6 +416,7 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
                 tip = listOf("适应屏幕", "裁剪填满", "拉伸填满")[next]
             }
             7 -> settings = true
+            8 -> pickEpisode?.invoke()
         }
     }
     BackHandler { if (visible) visible = false else close() }
@@ -320,7 +431,7 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
             Key.DirectionLeft, Key.DirectionRight -> {
                 val step = if (event.key == Key.DirectionLeft) -1 else 1
                 if (!visible || selected == -1) { selected = -1; activate(1 + step) }
-                else { selected = (selected + step).coerceIn(0, 7); show() }
+                else { selected = (selected + step).coerceIn(0, if (pickEpisode == null) 7 else 8); show() }
             }
             Key.DirectionUp -> { selected = -1; show() }
             Key.DirectionDown -> { selected = 1; show() }
@@ -341,7 +452,7 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
                 Text(source.item.label, color = Color.White, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
                     fontSize = 23.sp, maxLines = 1)
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("${source.quality}   ·   直放   ·   ", color = Color.White, fontSize = 15.sp)
+                    Text("${source.quality}   ·   " + (if (viaHelper) "直放 · Helper" else "直放") + "   ·   ", color = Color.White, fontSize = 15.sp)
                     Text(speed, color = Mint, fontSize = 15.sp)
                 }
             }
@@ -365,8 +476,9 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
                 Text(time(duration), color = Color.White, fontSize = 17.sp)
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                listOf("快退", if (playing) "暂停" else "播放", "快进", "音轨", "字幕", "倍速", "画面", "设置")
+                horizontalArrangement = Arrangement.spacedBy(if (pickEpisode == null) 16.dp else 10.dp)) {
+                val labels = listOf("快退", if (playing) "暂停" else "播放", "快进", "音轨", "字幕", "倍速", "画面", "设置")
+                (if (pickEpisode == null) labels else labels + "选集")
                     .forEachIndexed { index, name ->
                         if (index == 3) Spacer(Modifier.weight(1f))
                         val active = index == selected
@@ -379,6 +491,7 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
                                 when {
                                     index == 1 && !playing -> Icon(Icons.Default.PlayArrow, name, Modifier.size(38.dp), ink)
                                     index == 7 -> Icon(Icons.Default.Settings, name, Modifier.size(28.dp), ink)
+                                    index == 8 -> Icon(Icons.AutoMirrored.Filled.List, name, Modifier.size(28.dp), ink)
                                     else -> ControlIcon(index, ink, if (index < 3) 34.dp else 26.dp)
                                 }
                                 if (index == 0 || index == 2) Text("10", color = ink, fontSize = 12.sp)
@@ -395,6 +508,9 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(source.label, color = Dim)
+                        Text("播放速度  ${player.playbackParameters.speed} ×", color = Dim)
+                        if (pickEpisode != null) TvButton("自动连播   " + if (autoplay) "开启" else "关闭",
+                            compact = true) { setAutoplay(!autoplay) }
                         TvButton("字幕大小   $subtitleSize%", compact = true) {
                             subtitleSize = when (subtitleSize) { 100 -> 125; 125 -> 150; 150 -> 75; else -> 100 }
                             view?.subtitleView?.setFractionalTextSize(.0533f * subtitleSize / 100)

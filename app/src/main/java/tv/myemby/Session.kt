@@ -49,5 +49,9 @@ class SessionStore(context: Context) {
         }.getOrNull()
     }
 
+    var helper: String
+        get() = prefs.getString("helper", "") ?: ""
+        set(value) = prefs.edit().putString("helper", value).apply()
+
     fun clear() = prefs.edit().remove("login").apply()
 }

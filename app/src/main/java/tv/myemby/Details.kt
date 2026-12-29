@@ -80,8 +80,9 @@ fun Details(api: Emby, loader: ImageLoader, entry: Entry, back: () -> Unit,
         } catch (e: Exception) { error = e.hint() }
     }
     val source = sources.getOrNull(version)
-    var audio by remember(version) { mutableStateOf<Int?>(null) }
-    var subtitle by remember(version) { mutableStateOf<Int?>(null) }
+    val restored = remember(source) { source?.let { api.watch?.restore(it) ?: it } }
+    var audio by remember(source) { mutableStateOf(restored?.audio) }
+    var subtitle by remember(source) { mutableStateOf(restored?.subtitle) }
     if (source != null && choosing.isNotEmpty()) {
         val choices = when (choosing) {
             "版本" -> sources.map { it.label }
@@ -103,8 +104,14 @@ fun Details(api: Emby, loader: ImageLoader, entry: Entry, back: () -> Unit,
                         TvButton(name, modifier.fillMaxWidth(), compact = true, active = current == index) {
                             when (choosing) {
                                 "版本" -> version = index
-                                "音轨" -> audio = if (index == 0) null else index - 1
-                                else -> subtitle = if (index == 0) null else index - 2
+                                "音轨" -> {
+                                    audio = if (index == 0) null else index - 1
+                                    api.watch?.audio(source, audio)
+                                }
+                                else -> {
+                                    subtitle = if (index == 0) null else index - 2
+                                    api.watch?.subtitle(source, subtitle)
+                                }
                             }
                             choosing = ""
                         }

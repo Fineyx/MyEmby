@@ -7,3 +7,7 @@ local.properties
 .idea/
 *.jks
 *.keystore
+helper/config.json
+helper/cache/
+__pycache__/
+*.pyc

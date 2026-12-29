@@ -65,8 +65,11 @@ class MainActivity : ComponentActivity() {
                     val current = session
                     if (ready && current == null) Login(store) { session = it }
                     if (current != null) {
-                        val api = remember(current) { Emby(current, store.device) }
-                        Browser(api) {
+                        val api = remember(current) {
+                            Emby(current, store.device, WatchPreferences(applicationContext, current))
+                                .also { it.helper = store.helper }
+                        }
+                        Browser(api, store) {
                             store.clear()
                             session = null
                             CoroutineScope(Dispatchers.IO).launch { runCatching { api.logout() } }
@@ -163,7 +166,7 @@ private class Page(val mode: String, val parent: Entry? = null) {
 }
 
 @Composable
-private fun Browser(api: Emby, logout: () -> Unit) {
+private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
     val context = LocalContext.current
     val loader = remember { ImageLoader.Builder(context).okHttpClient(api.http)
         .diskCachePolicy(CachePolicy.DISABLED).build() }
@@ -173,27 +176,107 @@ private fun Browser(api: Emby, logout: () -> Unit) {
     var playback by remember { mutableStateOf<Pair<Source, Long>?>(null) }
     var settings by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf(false) }
+    var helperInput by remember { mutableStateOf("") }
+    var helperMsg by remember { mutableStateOf("") }
+    var helperBusy by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     fun back() { if (stack.size > 1) stack.removeAt(stack.lastIndex) }
     fun open(item: Entry) {
         stack.add(Page(if (item.type == "Series") "选集" else "详情", item))
     }
     fun play(source: Source, ms: Long) { playback = source to ms }
     BackHandler(stack.size > 1 && playback == null) { back() }
+    LaunchedEffect(settings) {
+        if (settings) {
+            confirm = false
+            helperInput = api.helper
+            helperMsg = ""
+            helperBusy = false
+        }
+    }
     val playing = playback
     if (playing != null) {
-        MoviePlayer(api, playing.first, playing.second) {
-            stack.first().loaded = false
-            playback = null
+        key(playing.first.item.id) {
+            MoviePlayer(api, playing.first, playing.second, { next ->
+                if (page.mode == "详情") stack[stack.lastIndex] = Page("详情", next.item)
+                play(next, next.item.resume)
+            }) {
+                stack.first().loaded = false
+                playback = null
+            }
         }
         return
     }
     if (settings) AlertDialog(onDismissRequest = { settings = false },
         title = { Text(if (confirm) "退出当前账号？" else "设置", color = Color.White) },
-        text = { Text(if (confirm) "此设备将清除登录信息" else
-            "MyEmby TV   v${BuildConfig.VERSION_NAME}\n${api.session.server.removeSuffix("/emby")}\n原画直放  ·  外语自动选择中文字幕", color = Dim) },
+        text = {
+            if (confirm) Text("此设备将清除登录信息", color = Dim)
+            else Column(Modifier.width(520.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("MyEmby TV   v${BuildConfig.VERSION_NAME}\n${api.session.server.removeSuffix("/emby")}\n原画直放  ·  外语自动选择中文字幕", color = Dim)
+                Spacer(Modifier.height(2.dp))
+                Text("电脑 Helper（局域网缓存加速）", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                Text("电脑运行 helper/start-helper.bat，把控制台显示的地址填到这里。Helper 只缓存和转发原画。",
+                    color = Dim, fontSize = 14.sp)
+                val manager = LocalFocusManager.current
+                OutlinedTextField(helperInput, { helperInput = it }, Modifier.fillMaxWidth().onPreviewKeyEvent {
+                    when (it.key) {
+                        Key.DirectionDown, Key.DirectionUp -> {
+                            if (it.type == KeyEventType.KeyDown)
+                                manager.moveFocus(if (it.key == Key.DirectionDown) FocusDirection.Down else FocusDirection.Up)
+                            true
+                        }
+                        else -> false
+                    }
+                }, singleLine = true, label = { Text("Helper 地址", color = Color.White) },
+                    placeholder = { Text("http://192.168.1.20:8099", color = Dim) })
+                val good = helperMsg == "已关闭 Helper" || helperMsg.startsWith("Helper 连接成功")
+                Text(when {
+                    helperBusy -> "测试中…"
+                    helperMsg.isNotEmpty() -> helperMsg
+                    api.helper.isNotEmpty() -> "已启用：${api.helper}"
+                    else -> "未启用，播放直连 Emby"
+                }, color = if (helperMsg.isEmpty() || good) Dim else Color(0xFFFFB4AA), fontSize = 14.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TvButton(if (helperBusy) "测试中…" else "保存并测试", active = true, compact = true) {
+                        if (!helperBusy) scope.launch {
+                            helperBusy = true
+                            helperMsg = ""
+                            try {
+                                val value = helperInput.trim()
+                                if (value.isEmpty()) {
+                                    api.helper = ""
+                                    store.helper = ""
+                                    helperInput = ""
+                                    helperMsg = "已关闭 Helper"
+                                } else {
+                                    val normalized = helperRoot(value)
+                                    helperMsg = api.testHelper(normalized)
+                                    api.helper = normalized
+                                    store.helper = normalized
+                                    helperInput = normalized
+                                }
+                            } catch (e: Exception) {
+                                helperMsg = "保存失败：${e.hint()}"
+                            } finally { helperBusy = false }
+                        }
+                    }
+                    TvButton("关闭 Helper", compact = true) {
+                        if (!helperBusy) {
+                            api.helper = ""
+                            store.helper = ""
+                            helperInput = ""
+                            helperMsg = "已关闭 Helper"
+                        }
+                    }
+                }
+            }
+        },
         confirmButton = { TvButton(if (confirm) "确认退出" else "退出登录") {
             if (confirm) logout() else confirm = true
-        } }, dismissButton = { TvButton("返回") { settings = false } })
+        } }, dismissButton = { TvButton(if (confirm) "取消" else "返回") {
+            if (confirm) confirm = false else settings = false
+        } })
     key(page) {
         when (page.mode) {
             "选集" -> Episodes(api, loader, page, ::back, ::open)
@@ -247,7 +330,7 @@ private fun Shelf(api: Emby, loader: ImageLoader, page: Page, open: (Entry) -> U
                 page.loaded = true
                 if (reset) {
                     page.selected = page.entries.find { it.id == page.selected?.id } ?: page.entries.firstOrNull()
-                    if (page.restore !in ids) page.restore = null
+                    if (page.restore?.let { it !in ids } == true) page.restore = null
                 }
             } catch (e: Exception) { error = e.hint() }
             finally { busy = false }
