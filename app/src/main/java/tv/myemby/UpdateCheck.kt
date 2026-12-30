@@ -4,11 +4,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 internal object UpdateCheck {
-    private const val API = "https://api.github.com/repos/Fineyx/MyEmby/releases/latest"
+    private const val API = "https://api.github.com/repos/Fineyx/MyEmby/releases?per_page=10"
     private val http = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
@@ -20,10 +19,14 @@ internal object UpdateCheck {
             if (!response.isSuccessful) return@withContext null
             response.body?.string().orEmpty()
         }
-        val tag = runCatching { JSONObject(body).optString("tag_name") }.getOrNull().orEmpty()
-        val version = tag.removePrefix("v").trim()
-        if (version.isEmpty() || !version.first().isDigit()) null
-        else if (compare(version, current) > 0) version else null
+        val versions = runCatching {
+            val array = org.json.JSONArray(body)
+            (0 until array.length()).mapNotNull { i ->
+                array.optJSONObject(i)?.optString("tag_name")?.removePrefix("v")?.trim()
+            }
+        }.getOrDefault(emptyList())
+        versions.filter { it.isNotEmpty() && it.first().isDigit() && compare(it, current) > 0 }
+            .maxWithOrNull(::compare)
     }
 
     internal fun compare(a: String, b: String): Int {
