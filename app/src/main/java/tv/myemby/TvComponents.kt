@@ -2,6 +2,9 @@ package tv.myemby
 
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -72,6 +75,28 @@ fun TvButton(label: String, modifier: Modifier = Modifier, icon: ImageVector? = 
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
+}
+
+@Composable
+internal fun ChoiceDialog(title: String, choices: List<String>, current: Int,
+                         dismiss: () -> Unit, choose: (Int) -> Unit) {
+    val focus = remember { FocusRequester() }
+    val initial = current.takeIf { it in choices.indices } ?: 0
+    var focusedOnce by remember { mutableStateOf(false) }
+    AlertDialog(onDismissRequest = dismiss, title = { Text(title, color = Color.White) },
+        text = {
+            LazyColumn(Modifier.heightIn(max = 240.dp), state = rememberLazyListState(initial),
+                verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                itemsIndexed(choices) { index, name ->
+                    val modifier = if (initial == index) Modifier.focusRequester(focus) else Modifier
+                    TvButton(name, modifier.fillMaxWidth(), compact = true, active = current == index) { choose(index) }
+                    if (initial == index && !focusedOnce) LaunchedEffect(Unit) {
+                        focus.requestFocus()
+                        focusedOnce = true
+                    }
+                }
+            }
+        }, confirmButton = { TvButton("返回", click = dismiss) })
 }
 
 @Composable
@@ -188,13 +213,14 @@ fun Cover(api: Emby, loader: ImageLoader, item: Entry, modifier: Modifier,
         Text(caption, Modifier.fillMaxWidth().padding(top = 5.dp, start = 3.dp), color = Color.White,
             textAlign = if (landscape) TextAlign.Start else TextAlign.Center, fontWeight = FontWeight.Bold,
             fontSize = if (wide) 15.sp else 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (wide) {
+        if (wide || (!episode && item.type == "Episode")) {
             val subtitle = when {
                 item.type == "Episode" -> "第${item.raw.optInt("ParentIndexNumber")}季 第${item.raw.optInt("IndexNumber")}集"
                 item.resume > 0 && item.duration > item.resume -> "剩余 " + minutes(item.duration - item.resume)
                 else -> item.raw.optString("ProductionYear")
             }
-            Text(subtitle, Modifier.padding(start = 3.dp), color = Dim, fontSize = 13.sp, maxLines = 1)
+            Text(subtitle, Modifier.fillMaxWidth().padding(start = 3.dp), color = Dim, fontSize = 13.sp,
+                maxLines = 1, textAlign = if (wide) TextAlign.Start else TextAlign.Center)
         }
     }
 }

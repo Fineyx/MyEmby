@@ -1,6 +1,30 @@
 package tv.myemby
 
+import androidx.media3.common.MimeTypes
+import org.json.JSONObject
 import java.util.Locale
+
+internal fun JSONObject.externalSubtitleFormat(): Pair<String, String>? {
+    if (!optBoolean("IsExternal") || optInt("Index", -1) < 0) return null
+    return when (optString("Codec").lowercase()) {
+        "subrip", "srt" -> "srt" to MimeTypes.APPLICATION_SUBRIP
+        "ssa", "ass" -> "ass" to MimeTypes.TEXT_SSA
+        "webvtt", "vtt" -> "vtt" to MimeTypes.TEXT_VTT
+        else -> null
+    }
+}
+
+internal data class Playback(val source: Source, val start: Long, val attempt: Int = 0,
+                             val playWhenReady: Boolean = true, val fallback: Int = 0) {
+    fun switchVersion(selected: Source, position: Long, resume: Boolean): Playback? {
+        if (selected.id == source.id) return null
+        return Playback(selected, position.coerceAtLeast(0), playWhenReady = resume)
+    }
+}
+
+internal fun List<Source>.closestVersion(previous: Source) =
+    firstOrNull { it.quality == previous.quality &&
+        it.video?.optString("Codec").equals(previous.video?.optString("Codec"), ignoreCase = true) } ?: first()
 
 data class Language(val code: String, val label: String = "", val forced: Boolean = false) {
     private val tag = code.lowercase().replace('_', '-')
@@ -45,7 +69,7 @@ fun bufferPlan(bitrate: Long): Pair<Int, Int> {
 
 private val clearestOrder = compareByDescending<Source> {
     (it.video?.optInt("Width") ?: 0).toLong() * (it.video?.optInt("Height") ?: 0)
-}.thenByDescending { it.video?.optLong("BitRate") ?: it.raw.optLong("BitRate") }
+}.thenByDescending { it.bitrate }
     .thenByDescending { it.height }
 
 fun clearestFirst(sources: List<Source>): List<Source> = sources.sortedWith(clearestOrder)
@@ -72,9 +96,7 @@ fun shouldAutoSwitch(current: Source, alt: Source): Boolean {
     val altRank = fallbackRank(alt)
     if (altRank > currentRank) return true
     if (altRank < currentRank) return false
-    val currentRate = current.video?.optLong("BitRate") ?: current.raw.optLong("BitRate")
-    val altRate = alt.video?.optLong("BitRate") ?: alt.raw.optLong("BitRate")
-    return currentRate > 0 && altRate > 0 && currentRate > altRate * 13 / 10
+    return current.bitrate > 0 && alt.bitrate > 0 && current.bitrate > alt.bitrate * 13 / 10
 }
 
 private fun fallbackRank(s: Source): Int {

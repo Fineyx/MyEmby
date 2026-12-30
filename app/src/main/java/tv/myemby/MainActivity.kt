@@ -68,7 +68,7 @@ class MainActivity : ComponentActivity() {
                     if (current != null) {
                         val api = remember(current) {
                             Emby(current, store.device, WatchPreferences(applicationContext, current), DeviceDecoders(applicationContext))
-                                .also { it.helper = store.helper; it.helperEnabled = store.helperEnabled }
+                                .also { it.helper = store.helper(current); it.helperEnabled = store.helperEnabled }
                         }
                         Browser(api, store) {
                             store.clear()
@@ -125,12 +125,12 @@ private fun Login(store: SessionStore, onLogin: (Session) -> Unit) {
             val nextField = KeyboardActions(
                 onNext = { manager.moveFocus(FocusDirection.Down) },
                 onDone = { manager.moveFocus(FocusDirection.Down) })
-            OutlinedTextField(server, { server = it }, field, singleLine = true,
+            OutlinedTextField(server, { server = it }, field.focusRequester(focus), singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                 keyboardActions = nextField,
                 label = { Text("服务器地址", color = Color.White) },
                 placeholder = { Text("https://media.example.com", color = Dim) })
-            OutlinedTextField(user, { user = it }, field.focusRequester(focus),
+            OutlinedTextField(user, { user = it }, field,
                 singleLine = true, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                 keyboardActions = nextField, label = { Text("用户名", color = Color.White) })
             OutlinedTextField(password, { password = it }, field, singleLine = true,
@@ -188,10 +188,8 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
     DisposableEffect(loader) { onDispose { loader.shutdown() } }
     val stack = remember { mutableStateListOf(Page("首页")) }
     val page = stack.last()
-    var playback by remember { mutableStateOf<Pair<Source, Long>?>(null) }
+    var playback by remember { mutableStateOf<Playback?>(null) }
     var playToken by remember { mutableIntStateOf(0) }
-    var playAttempt by remember { mutableIntStateOf(0) }
-    var playFallback by remember { mutableIntStateOf(0) }
     var settings by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf(false) }
     var helperInput by remember { mutableStateOf("") }
@@ -200,15 +198,12 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
     var matchRate by remember { mutableStateOf(store.matchRate) }
     var seekStep by remember { mutableStateOf(store.seekStep) }
     var notice by remember { mutableStateOf("") }
-    val scope = rememberCoroutineScope()
     fun back() { if (stack.size > 1) stack.removeAt(stack.lastIndex) }
     fun open(item: Entry) {
         stack.add(Page(if (item.type == "Series") "选集" else "详情", item))
     }
-    fun play(source: Source, ms: Long, attempt: Int = 0, fallback: Int = 0) {
-        playback = source to ms
-        playAttempt = attempt
-        playFallback = fallback
+    fun play(source: Source, ms: Long, fallback: Int = 0) {
+        playback = Playback(source, ms, fallback = fallback)
         playToken++
     }
     BackHandler(stack.size > 1 && playback == null) { back() }
@@ -225,10 +220,12 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
     }
     val playing = playback
     if (playing != null) {
-        key(playing.first.item.id, playing.first.id, playing.first.playId, playToken) {
-            MoviePlayer(api, playing.first, playing.second, playAttempt, playFallback, { next, startAt, attempt, fallback ->
-                if (page.mode == "详情" && page.parent?.id != next.item.id) stack[stack.lastIndex] = Page("详情", next.item)
-                play(next, startAt, attempt, fallback)
+        key(playToken) {
+            MoviePlayer(api, playing, { next ->
+                if (page.mode == "详情" && page.parent?.id != next.source.item.id)
+                    stack[stack.lastIndex] = Page("详情", next.source.item)
+                playback = next
+                playToken++
             }) {
                 stack.first().loaded = false
                 playback = null
@@ -245,6 +242,7 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
                 LaunchedEffect(Unit) { withFrameNanos { }; saveFocus.requestFocus() }
                 Column(Modifier.width(520.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                val settingsScope = rememberCoroutineScope()
                 Text("MyEmby TV   v${BuildConfig.VERSION_NAME}\n${api.session.server.removeSuffix("/emby")}\n原画直放  ·  外语自动选择中文字幕", color = Dim)
                 Spacer(Modifier.height(2.dp))
                 Text("电脑 Helper（局域网缓存加速）", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
@@ -275,7 +273,7 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     TvButton(if (helperBusy) "测试中…" else "保存并测试", Modifier.focusRequester(saveFocus),
                         active = true, compact = true) {
-                        if (!helperBusy) scope.launch {
+                        if (!helperBusy) settingsScope.launch {
                             helperBusy = true
                             helperMsg = ""
                             try {
@@ -283,7 +281,7 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
                                 if (value.isEmpty()) {
                                     api.helper = ""
                                     api.helperEnabled = true
-                                    store.helper = ""
+                                    store.setHelper(api.session, "")
                                     store.helperEnabled = true
                                     helperInput = ""
                                     helperMsg = "已关闭 Helper"
@@ -292,11 +290,12 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
                                     helperMsg = api.testHelper(normalized)
                                     api.helper = normalized
                                     api.helperEnabled = true
-                                    store.helper = normalized
+                                    store.setHelper(api.session, normalized)
                                     store.helperEnabled = true
                                     helperInput = normalized
                                 }
-                            } catch (e: Exception) {
+                            } catch (e: CancellationException) { throw e }
+                            catch (e: Exception) {
                                 helperMsg = "保存失败：${e.hint()}"
                             } finally { helperBusy = false }
                         }
@@ -305,7 +304,7 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
                         if (!helperBusy) {
                             api.helper = ""
                             api.helperEnabled = true
-                            store.helper = ""
+                            store.setHelper(api.session, "")
                             store.helperEnabled = true
                             helperInput = ""
                             helperMsg = "已关闭 Helper"
@@ -330,7 +329,7 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
                         notice = "已清空搜索历史"
                     }
                     TvButton("清除图片缓存", compact = true) {
-                        scope.launch {
+                        settingsScope.launch {
                             loader.memoryCache?.clear()
                             loader.diskCache?.clear()
                             notice = "已清除图片缓存"
@@ -377,11 +376,33 @@ private fun Shelf(api: Emby, loader: ImageLoader, page: Page, open: (Entry) -> U
     var history by remember { mutableStateOf(emptyList<String>()) }
     var views by remember { mutableStateOf(emptyList<Entry>()) }
     var picking by remember { mutableStateOf(false) }
+    var retry by remember { mutableStateOf<(() -> Unit)?>(null) }
     val lastView = page.view
+    fun pickView() {
+        if (busy) return
+        busy = true
+        error = ""
+        retry = null
+        scope.launch {
+            try {
+                if (views.isEmpty()) views = api.views()
+                picking = true
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { error = e.hint(); retry = ::pickView }
+            finally { busy = false }
+        }
+    }
     fun load(reset: Boolean) {
         if (busy) return
         busy = true
         error = ""
+        retry = null
+        if (reset && !home) {
+            // The filter has already changed. Never append to results from the previous query.
+            page.more = false
+            page.loaded = false
+            page.entries.clear()
+        }
         scope.launch {
             try {
                 val offset = if (reset) 0 else page.entries.size
@@ -406,7 +427,8 @@ private fun Shelf(api: Emby, loader: ImageLoader, page: Page, open: (Entry) -> U
                     if (page.restore?.let { it !in ids } == true) page.restore = null
                     if (search) page.restore = page.entries.firstOrNull()?.id
                 }
-            } catch (e: Exception) { error = e.hint() }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { error = e.hint(); retry = { load(reset) } }
             finally { busy = false }
         }
     }
@@ -456,6 +478,8 @@ private fun Shelf(api: Emby, loader: ImageLoader, page: Page, open: (Entry) -> U
         if (home && hero != null) Art(api, loader, hero)
         Column {
             TopBar(page.mode, { if (it != page.mode) select(it) else if (!search) load(true) }, settings, start)
+            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (error.isNotEmpty()) TvButton("$error · 重试") { retry?.invoke() }
             if (home && hero != null) {
                 Home(api, loader, page, hero, ::detail, play)
                 return@Column
@@ -502,20 +526,13 @@ private fun Shelf(api: Emby, loader: ImageLoader, page: Page, open: (Entry) -> U
                 }
                 Spacer(Modifier.weight(1f))
                 if (page.mode == "媒体库") TvButton(lastView?.title ?: "分库", Modifier.widthIn(max = 128.dp),
-                    compact = true, icon = Icons.Default.ArrowDropDown) {
-                    if (!busy) scope.launch {
-                        try { if (views.isEmpty()) views = api.views(); picking = true }
-                        catch (e: Exception) { error = e.hint() }
-                    }
-                }
+                    compact = true, icon = Icons.Default.ArrowDropDown, click = ::pickView)
                 TvButton(if (page.byName) "按名称" else "最新添加", icon = Icons.AutoMirrored.Filled.List,
                     compact = true, transparent = true) {
                     if (!busy) { page.byName = !page.byName; load(true) }
                 }
             }
-            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (error.isNotEmpty()) TvButton("$error · 重试") { load(true) }
-            if (!busy && page.loaded && page.entries.isEmpty()) Text(
+            if (!busy && error.isEmpty() && page.loaded && page.entries.isEmpty()) Text(
                 if (page.mode == "收藏") "还没有收藏，进入影片详情按心形按钮即可收藏" else "暂无内容",
                 Modifier.padding(28.dp), color = Dim)
             if (!home) LazyVerticalGrid(GridCells.Fixed(6), state = page.grid,
@@ -547,11 +564,11 @@ private fun Restore(page: Page, entry: Entry, focus: FocusRequester) {
 private fun ColumnScope.Home(api: Emby, loader: ImageLoader, page: Page, hero: Entry,
                              detail: (Entry) -> Unit, play: (Source, Long) -> Unit) {
     val action = remember { FocusRequester() }
-    var rich by remember(hero.id) { mutableStateOf(hero) }
+    var rich by remember(hero) { mutableStateOf(hero) }
     var loading by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    LaunchedEffect(hero.id) {
+    LaunchedEffect(hero) {
         delay(260)
         try { rich = api.detail(hero.id) } catch (_: java.io.IOException) { }
         catch (_: org.json.JSONException) { }
@@ -568,13 +585,15 @@ private fun ColumnScope.Home(api: Emby, loader: ImageLoader, page: Page, hero: E
         })
         Spacer(Modifier.height(22.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            val text = when { loading -> "连接中…"; !hero.playable -> "选集"; hero.resume > 0 -> "继续播放"; else -> "播放" }
+            val current = rich
+            val resume = current.resumeFrom(hero)
+            val text = when { loading -> "连接中…"; !hero.playable -> "选集"; resume > 0 -> "继续播放"; else -> "播放" }
             TvButton(text, Modifier.focusRequester(action), icon = Icons.Default.PlayArrow, pill = true) {
                 if (!hero.playable) detail(hero)
                 else if (!loading) {
                     loading = true
                     scope.launch {
-                        try { play(api.sources(hero).first(), hero.resume) }
+                        try { play(api.sources(current).first(), resume) }
                         catch (e: Exception) {
                             if (isActive) android.widget.Toast.makeText(context, e.hint(), android.widget.Toast.LENGTH_LONG).show()
                         } finally { loading = false }
