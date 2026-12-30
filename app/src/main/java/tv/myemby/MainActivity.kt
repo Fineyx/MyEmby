@@ -195,6 +195,7 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
     var helperInput by remember { mutableStateOf("") }
     var helperMsg by remember { mutableStateOf("") }
     var helperBusy by remember { mutableStateOf(false) }
+    var updateVersion by remember { mutableStateOf("") }
     var matchRate by remember { mutableStateOf(store.matchRate) }
     var seekStep by remember { mutableStateOf(store.seekStep) }
     var mediaCache by remember { mutableStateOf(store.mediaCache) }
@@ -216,12 +217,14 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
             helperInput = api.helper
             helperMsg = ""
             helperBusy = false
+            updateVersion = ""
             matchRate = store.matchRate
             seekStep = store.seekStep
             mediaCache = store.mediaCache
             autoSubtitles = api.watch?.autoSubtitles ?: true
             notice = ""
             cacheSize = withContext(Dispatchers.IO) { MediaCache.size(context.applicationContext) }
+            updateVersion = runCatching { UpdateCheck.latest(BuildConfig.VERSION_NAME) }.getOrNull().orEmpty()
         }
     }
     val playing = playback
@@ -250,9 +253,10 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 val settingsScope = rememberCoroutineScope()
                 Text("MyEmby TV   v${BuildConfig.VERSION_NAME}\n${api.session.server.removeSuffix("/emby")}\n原画直放  ·  外语自动选择中文字幕", color = Dim)
+                if (updateVersion.isNotEmpty()) Text("发现新版本 v$updateVersion，请到 GitHub Releases 下载更新", color = Mint, fontSize = 14.sp)
                 Spacer(Modifier.height(2.dp))
                 Text("电脑 Helper（局域网缓存加速）", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
-                Text("电脑运行 helper/start-helper.bat，把控制台显示的地址填到这里。Helper 只缓存和转发原画。",
+                Text("电脑运行 helper/start-helper.bat，可点「自动发现」或手动填入地址。Helper 只缓存和转发原画。",
                     color = Dim, fontSize = 14.sp)
                 val manager = LocalFocusManager.current
                 OutlinedTextField(helperInput, { helperInput = it }, Modifier.fillMaxWidth().onPreviewKeyEvent {
@@ -314,6 +318,30 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
                             store.helperEnabled = true
                             helperInput = ""
                             helperMsg = "已关闭 Helper"
+                        }
+                    }
+                    TvButton("自动发现", compact = true) {
+                        if (!helperBusy) settingsScope.launch {
+                            helperBusy = true
+                            helperMsg = "正在搜索局域网 Helper…"
+                            try {
+                                val found = HelperDiscovery.find()
+                                if (found == null) {
+                                    helperMsg = "未发现 Helper，请确认电脑已启动 0.1.2 或更新版本"
+                                } else {
+                                    val normalized = helperRoot(found)
+                                    helperMsg = api.testHelper(normalized)
+                                    if (helperMsg.startsWith("Helper 连接成功")) {
+                                        api.helper = normalized
+                                        api.helperEnabled = true
+                                        helperInput = normalized
+                                        store.setHelper(api.session, normalized)
+                                        store.helperEnabled = true
+                                    }
+                                }
+                            } catch (e: CancellationException) { throw e }
+                            catch (e: Exception) { helperMsg = "自动发现失败：${e.hint()}" }
+                            finally { helperBusy = false }
                         }
                     }
                 }

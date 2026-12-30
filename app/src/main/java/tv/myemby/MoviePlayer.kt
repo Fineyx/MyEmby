@@ -776,7 +776,26 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
     var subtitleStyle by remember { mutableIntStateOf(store.subtitleStyle) }
     var subtitlePosition by remember { mutableIntStateOf(store.subtitlePosition) }
     var autoSubtitles by remember { mutableStateOf(preferences.autoSubtitles) }
+    var sleepMinutes by remember { mutableIntStateOf(0) }
+    var sleepLeft by remember { mutableLongStateOf(0L) }
+    var skipIntro by remember { mutableStateOf(false) }
+    var introEnd by remember { mutableLongStateOf(0L) }
     var diag by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        while (isActive) {
+            delay(1000)
+            val now = SystemClock.elapsedRealtime()
+            if (sleepMinutes > 0) {
+                sleepLeft = (sleepLeft - 1000).coerceAtLeast(0)
+                if (sleepLeft == 0L) {
+                    sleepMinutes = 0
+                    player.pause()
+                    Toast.makeText(context, "睡眠定时已到，播放已暂停", Toast.LENGTH_SHORT).show()
+                }
+            }
+            if (introEnd > 0) skipIntro = player.currentPosition in 0 until introEnd
+        }
+    }
     LaunchedEffect(settings) {
         if (!settings) return@LaunchedEffect
         while (isActive) {
@@ -836,6 +855,11 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
         visible = true
         tip = ""
     }
+    fun setSleep(minutes: Int) {
+        sleepMinutes = minutes
+        sleepLeft = minutes * 60_000L
+        tip = if (minutes == 0) "已关闭睡眠定时" else "睡眠定时 ${minutes} 分钟"
+    }
     fun activate(index: Int) {
         show()
         when (index) {
@@ -866,6 +890,7 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
         }
     }
     BackHandler { if (visible) visible = false else close() }
+    var lastSeek by remember { mutableLongStateOf(0L) }
     Box(Modifier.fillMaxSize().focusRequester(focus).onPreviewKeyEvent { event ->
         if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
         when (event.key) {
@@ -876,8 +901,16 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
             }
             Key.DirectionLeft, Key.DirectionRight -> {
                 val step = if (event.key == Key.DirectionLeft) -1 else 1
-                if (!visible || selected == -1) { selected = -1; activate(1 + step) }
-                else { selected = (selected + step).coerceIn(0, if (pickEpisode == null) 7 else if (nextEpisode == null) 8 else 9); show() }
+                if (!visible || selected == -1) {
+                    selected = -1
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastSeek >= 220) {
+                        lastSeek = now
+                        activate(1 + step)
+                    }
+                } else {
+                    selected = (selected + step).coerceIn(0, if (pickEpisode == null) 7 else if (nextEpisode == null) 8 else 9); show()
+                }
             }
             Key.DirectionUp -> { selected = -1; show() }
             Key.DirectionDown -> { selected = 1; show() }
@@ -907,7 +940,15 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
         if (visible) Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
             .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(.94f))))
             .padding(horizontal = 38.dp, vertical = 28.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text(tip.ifEmpty { if (selected == -1) "左右快进快退  ·  下键返回控制栏" else "" }, color = Mint)
+            Text(tip.ifEmpty { if (sleepMinutes > 0 && selected == -1)
+                "睡眠定时 ${sleepLeft / 60000} 分 ${sleepLeft / 1000 % 60} 秒  ·  左右快进快退"
+            else if (selected == -1) "左右快进快退  ·  下键返回控制栏" else "" }, color = Mint)
+            if (skipIntro && introEnd > 0) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TvButton("跳过片头  ›", compact = true, active = true) {
+                    player.seekTo(introEnd)
+                    skipIntro = false
+                }
+            }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                 Text(time(position), color = Color.White, fontSize = 17.sp)
                 Canvas(Modifier.weight(1f).height(20.dp)) {
@@ -981,6 +1022,18 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
                         TvButton("快进步长   $seekStep 秒", compact = true) {
                             seekStep = if (seekStep == 10) 30 else 10
                             store.seekStep = seekStep
+                        }
+                        TvButton("睡眠定时   " + if (sleepMinutes == 0) "关闭" else "$sleepMinutes 分钟", compact = true) {
+                            setSleep(when (sleepMinutes) { 0 -> 15; 15 -> 30; 30 -> 60; else -> 0 })
+                        }
+                        TvButton("跳过片头   " + if (introEnd == 0L) "关闭" else "${introEnd / 1000} 秒", compact = true) {
+                            introEnd = when (introEnd) {
+                                0L -> 90_000L
+                                90_000L -> 120_000L
+                                120_000L -> 180_000L
+                                else -> 0L
+                            }
+                            skipIntro = introEnd > 0 && player.currentPosition < introEnd
                         }
                         if (diag.isNotEmpty()) Text(diag, color = Dim, fontSize = 13.sp, lineHeight = 19.sp)
                     }

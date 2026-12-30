@@ -24,7 +24,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
+DISCOVERY_MAGIC = b"MYEMBY_HELPER_DISCOVER_V1"
 CHUNK_SIZE = 4 * 1024 * 1024
 IO_CHUNK = 256 * 1024
 MAX_REDIRECTS = 5
@@ -828,6 +829,42 @@ def local_addresses():
     return addresses
 
 
+def start_discovery(port, version, configured):
+    """Answer UDP LAN discovery broadcasts with this helper's address."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("", 8098))
+    except OSError:
+        print("局域网自动发现端口 8098 已被占用，电视端需手动填写地址", flush=True)
+        sock.close()
+        return None
+
+    def serve():
+        while True:
+            try:
+                data, addr = sock.recvfrom(256)
+            except OSError:
+                return
+            if data.strip() != DISCOVERY_MAGIC:
+                continue
+            payload = json.dumps({
+                "ok": True,
+                "version": version,
+                "port": port,
+                "configured": bool(configured),
+                "addresses": local_addresses(),
+            }, separators=(",", ":")).encode("utf-8")
+            try:
+                sock.sendto(payload, addr)
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=serve, name="helper-discovery", daemon=True)
+    thread.start()
+    return sock
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="MyEmby Helper 局域网缓存转发服务")
     parser.add_argument("--config", default=str(Path(__file__).resolve().parent / "config.json"))
@@ -871,12 +908,19 @@ def main(argv=None):
             print("电视端 Helper 地址: http://%s:%d" % (ip, port), flush=True)
     else:
         print("电视端 Helper 地址: http://%s:%d" % (config["bind"], port), flush=True)
+    discovery = None
+    if config["bind"] in ("0.0.0.0", "::"):
+        discovery = start_discovery(port, VERSION, app.upstream.configured)
+        if discovery is not None:
+            print("局域网自动发现已开启（UDP 8098）", flush=True)
     print("按 Ctrl+C 停止", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n已停止")
     finally:
+        if discovery is not None:
+            discovery.close()
         server.server_close()
     return 0
 

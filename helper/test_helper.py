@@ -2,6 +2,7 @@ import http.client
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -479,6 +480,28 @@ class EvictionTests(HelperTestBase):
         self.assertNotIn(helper.cache_key(url1), self.app.cache.entries)
         self.assertIn(helper.cache_key(url2), self.app.cache.entries)
         self.assertLessEqual(self.app.cache.stats()["cached_bytes"], self.app.cache.limit_bytes)
+
+
+class DiscoveryTests(unittest.TestCase):
+    def test_discovery_answers_with_helper_address(self):
+        sock = helper.start_discovery(8099, "0.1.2", True)
+        self.assertIsNotNone(sock)
+        try:
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            probe.settimeout(3)
+            try:
+                probe.sendto(helper.DISCOVERY_MAGIC, ("127.0.0.1", 8098))
+                data, _ = probe.recvfrom(2048)
+            finally:
+                probe.close()
+            reply = json.loads(data.decode("utf-8"))
+            self.assertTrue(reply["ok"])
+            self.assertEqual(reply["version"], "0.1.2")
+            self.assertEqual(reply["port"], 8099)
+            self.assertTrue(reply["configured"])
+            self.assertIsInstance(reply["addresses"], list)
+        finally:
+            sock.close()
 
 
 if __name__ == "__main__":
