@@ -14,6 +14,17 @@ internal fun JSONObject.externalSubtitleFormat(): Pair<String, String>? {
     }
 }
 
+internal fun importedSubtitleFormat(name: String, content: String): Pair<String, String> {
+    val lower = name.lowercase()
+    val head = content.trimStart('\uFEFF', ' ', '\t', '\r', '\n').take(64)
+    return when {
+        lower.endsWith(".ass") || lower.endsWith(".ssa") || head.startsWith("[Script Info]") ->
+            "ass" to MimeTypes.TEXT_SSA
+        lower.endsWith(".vtt") || head.startsWith("WEBVTT") -> "vtt" to MimeTypes.TEXT_VTT
+        else -> "srt" to MimeTypes.APPLICATION_SUBRIP
+    }
+}
+
 internal data class Playback(val source: Source, val start: Long, val attempt: Int = 0,
                              val playWhenReady: Boolean = true, val fallback: Int = 0) {
     fun switchVersion(selected: Source, position: Long, resume: Boolean): Playback? {

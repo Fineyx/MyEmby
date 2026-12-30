@@ -21,6 +21,12 @@ private fun JSONObject.languageKey(): String {
 internal fun JSONObject.trackKey() = listOf(languageKey(), optString("DisplayTitle").replace('|', ' '),
     optString("Codec"), optInt("Channels"), optBoolean("IsForced")).joinToString("|")
 
+internal fun restoredSubtitle(saved: String?, auto: Boolean, tracks: List<JSONObject>): Int? = when {
+    saved == "off" -> -1
+    saved == null && !auto -> -1
+    else -> tracks.matchTrack(saved)
+}
+
 internal fun List<JSONObject>.matchTrack(key: String?): Int? {
     if (key.isNullOrEmpty()) return null
     val saved = key.split('|')
@@ -51,6 +57,11 @@ class WatchPreferences(context: Context, session: Session) {
         get() = prefs.getBoolean(account + "autoplay", true)
         set(value) = prefs.edit().putBoolean(account + "autoplay", value).apply()
 
+    // When off, foreign audio no longer enables Chinese subtitles automatically. Manual choices still win.
+    var autoSubtitles: Boolean
+        get() = prefs.getBoolean(account + "auto_subtitles", true)
+        set(value) = prefs.edit().putBoolean(account + "auto_subtitles", value).apply()
+
     fun source(item: Entry): String? = prefs.getString(key(item) + ":source", null)
     fun source(item: Entry, value: String) = prefs.edit().putString(key(item) + ":source", value).apply()
 
@@ -59,9 +70,8 @@ class WatchPreferences(context: Context, session: Session) {
 
     fun restore(s: Source): Source {
         val prefix = key(s.item)
-        val text = prefs.getString("$prefix:sub", null)
         return s.copy(audio = s.audioTracks.matchTrack(prefs.getString("$prefix:audio", null)),
-            subtitle = if (text == "off") -1 else s.subtitles.matchTrack(text))
+            subtitle = restoredSubtitle(prefs.getString("$prefix:sub", null), autoSubtitles, s.subtitles))
     }
 
     fun audio(s: Source, index: Int?) = prefs.edit().putString(key(s.item) + ":audio",

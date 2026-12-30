@@ -34,6 +34,11 @@ fun helperRoot(input: String): String {
 private fun HttpUrl.below(base: HttpUrl) = scheme == base.scheme && host == base.host &&
     port == base.port && encodedPath.startsWith(base.encodedPath.trimEnd('/') + "/")
 
+internal fun sameOriginRedirect(origin: HttpUrl, current: HttpUrl, location: String?): HttpUrl? {
+    val target = location?.let { runCatching { current.resolve(it) }.getOrNull() } ?: return null
+    return target.takeIf { it.below(origin) }
+}
+
 internal fun helperStatus(data: JSONObject): String {
     if (!data.optBoolean("ok")) throw Problem("Helper 状态异常")
     if (!data.optBoolean("configured")) throw Problem("Helper 未配置 Emby 服务器，请编辑电脑上的 config.json")
@@ -135,19 +140,37 @@ class Emby(val session: Session, device: String, val watch: WatchPreferences? = 
     private val api = http.newBuilder().followRedirects(false).build()
 
     private suspend fun request(path: String, body: JSONObject? = null, delete: Boolean = false) = withContext(Dispatchers.IO) {
-        val builder = Request.Builder().url(root + path)
-        if (delete) builder.delete()
-        if (body != null) builder.post(body.toString().toRequestBody("application/json".toMediaType()))
-        api.newCall(builder.build()).execute().use {
-            if (!it.isSuccessful) throw Problem(when (it.code) {
-                401 -> if (user.isEmpty()) "登录失败，请检查账号和密码" else "登录已失效，请退出并重新登录"
-                403 -> "没有访问权限，请检查服规或账号状态"
-                429 -> "请求过于频繁，请稍后再试"
-                else -> "服务器返回 HTTP ${it.code}"
-            })
-            val text = it.body?.string().orEmpty()
-            if (text.isBlank()) JSONObject() else JSONObject(text)
+        var url = (root + path).toHttpUrl()
+        var payload = body
+        var method = when { delete -> "DELETE"; body != null -> "POST"; else -> "GET" }
+        var hops = 0
+        var result: JSONObject? = null
+        while (result == null) {
+            val builder = Request.Builder().url(url)
+            when (method) {
+                "DELETE" -> builder.delete()
+                "POST" -> builder.post((payload ?: JSONObject()).toString().toRequestBody("application/json".toMediaType()))
+            }
+            api.newCall(builder.build()).execute().use { response ->
+                if (response.code in setOf(301, 302, 303, 307, 308)) {
+                    val target = sameOriginRedirect(origin, url, response.header("Location"))
+                    if (target == null || hops >= 3) throw Problem("服务器返回 HTTP ${response.code}")
+                    url = target
+                    hops++
+                    if (response.code == 303) { method = "GET"; payload = null }
+                } else {
+                    if (!response.isSuccessful) throw Problem(when (response.code) {
+                        401 -> if (user.isEmpty()) "登录失败，请检查账号和密码" else "登录已失效，请退出并重新登录"
+                        403 -> "没有访问权限，请检查服规或账号状态"
+                        429 -> "请求过于频繁，请稍后再试"
+                        else -> "服务器返回 HTTP ${response.code}"
+                    })
+                    val text = response.body?.string().orEmpty()
+                    result = if (text.isBlank()) JSONObject() else JSONObject(text)
+                }
+            }
         }
+        result ?: JSONObject()
     }
 
     suspend fun login(name: String, password: String): Session {

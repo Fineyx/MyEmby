@@ -3,6 +3,8 @@ package tv.myemby
 import org.junit.Assert.*
 import org.junit.Test
 import org.json.JSONObject
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import androidx.media3.common.MimeTypes
 
 class RulesTest {
     @Test fun compactTrackNames() {
@@ -154,5 +156,35 @@ class RulesTest {
         assertEquals("d", recommendSource(all, fhdAvc)?.id)
         assertEquals("c", recommendSource(all, fhdHevc)?.id)
         assertNull(recommendSource(listOf(uhd), uhd))
+    }
+
+    @Test fun importedSubtitleFormatDetectsType() {
+        assertEquals("srt" to MimeTypes.APPLICATION_SUBRIP,
+            importedSubtitleFormat("movie.zh.srt", "1\n00:00:01,000 --> 00:00:02,000\n你好"))
+        assertEquals("ass" to MimeTypes.TEXT_SSA,
+            importedSubtitleFormat("sub.txt", "\uFEFF[Script Info]\nTitle: test"))
+        assertEquals("vtt" to MimeTypes.TEXT_VTT,
+            importedSubtitleFormat("sub", "\nWEBVTT\n\n00:01.000 --> 00:02.000\nhi"))
+        assertEquals("srt" to MimeTypes.APPLICATION_SUBRIP, importedSubtitleFormat("unknown.dat", "hello"))
+    }
+
+    @Test fun subtitleRestoreHonorsPermanentOffAndManualChoices() {
+        val tracks = listOf(
+            JSONObject("""{"Language":"chi","DisplayTitle":"简中","Codec":"subrip","Channels":0}"""),
+            JSONObject("""{"Language":"eng","DisplayTitle":"English","Codec":"subrip","Channels":0}"""))
+        assertNull(restoredSubtitle(null, true, tracks))
+        assertEquals(-1, restoredSubtitle(null, false, tracks))
+        assertEquals(0, restoredSubtitle(tracks[0].trackKey(), false, tracks))
+        assertEquals(-1, restoredSubtitle("off", true, tracks))
+    }
+
+    @Test fun apiRedirectsStayOnSameOrigin() {
+        val origin = "https://example.org/emby".toHttpUrl()
+        val current = "https://example.org/emby/Users/u/Items".toHttpUrl()
+        assertEquals("https://example.org/emby/Users/u/Items/1".toHttpUrl(),
+            sameOriginRedirect(origin, current, "/emby/Users/u/Items/1"))
+        assertNull(sameOriginRedirect(origin, current, "https://evil.example/emby/steal"))
+        assertNull(sameOriginRedirect(origin, current, "https://example.org/other"))
+        assertNull(sameOriginRedirect(origin, current, null))
     }
 }

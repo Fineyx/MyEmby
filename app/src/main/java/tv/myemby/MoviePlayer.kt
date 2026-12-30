@@ -8,8 +8,11 @@ import android.content.ContextWrapper
 import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.SystemClock
+import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
@@ -49,6 +52,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.*
 import androidx.media3.datasource.*
+import androidx.media3.datasource.cache.CacheDataSink
+import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -59,6 +64,10 @@ import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import androidx.tv.material3.Text
 import kotlinx.coroutines.*
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
 import java.util.concurrent.atomic.AtomicLong
 import java.util.Locale
 
@@ -89,6 +98,37 @@ private fun externalSubs(api: Emby, s: Source) = s.subtitles.mapNotNull { track 
         .setLanguage(track.optString("Language")).setLabel(track.optString("DisplayTitle")).build()
 }
 
+private data class ImportedSubtitle(val file: File, val mime: String, val label: String)
+
+private fun readImportedSubtitle(context: Context, uri: Uri): ImportedSubtitle {
+    val resolver = context.contentResolver
+    val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) cursor.getString(0) else null
+    }?.takeIf { it.isNotBlank() } ?: "外部字幕.srt"
+    val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: throw Problem("无法读取字幕文件")
+    if (bytes.size > 5 * 1024 * 1024) throw Problem("字幕文件过大")
+    val bom = when {
+        bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() -> Charsets.UTF_16LE
+        bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte() -> Charsets.UTF_16BE
+        else -> null
+    }
+    val utf8 = if (bom == null) runCatching {
+        Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()
+    }.getOrNull() else null
+    val text = when {
+        bom != null -> String(bytes, bom)
+        utf8 != null -> utf8
+        else -> String(bytes, Charset.forName("GB18030"))
+    }
+    val data = if (bom != null || utf8 != null) bytes else text.toByteArray(Charsets.UTF_8)
+    val (ext, mime) = importedSubtitleFormat(name, text)
+    val dir = File(context.cacheDir, "subtitles").apply { mkdirs() }
+    val file = File(dir, "imported-${System.currentTimeMillis()}.$ext")
+    file.writeBytes(data)
+    return ImportedSubtitle(file, mime, "外部字幕 · $name")
+}
+
 private data class Track(val group: Tracks.Group, val index: Int) {
     val format = group.getTrackFormat(index)
     val language = Language(format.language.orEmpty(), format.label.orEmpty(),
@@ -115,13 +155,20 @@ internal fun MoviePlayer(api: Emby, playback: Playback, change: (Playback) -> Un
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val meter = remember { Meter() }
+    val store = remember(context) { SessionStore(context.applicationContext) }
     val player = remember {
-        val factory = OkHttpDataSource.Factory(api.http).setTransferListener(meter)
+        val upstream = OkHttpDataSource.Factory(api.http).setTransferListener(meter)
+        val dataSource: DataSource.Factory = if (store.mediaCache) {
+            val cache = MediaCache.get(context)
+            CacheDataSource.Factory().setCache(cache).setUpstreamDataSourceFactory(upstream)
+                .setCacheWriteDataSinkFactory(CacheDataSink.Factory().setCache(cache))
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        } else upstream
         val buffer = bufferPlan(source.bitrate)
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(buffer.first, buffer.second, 2_000, 4_000).build()
         val renderers = DefaultRenderersFactory(context).setEnableDecoderFallback(true)
-        ExoPlayer.Builder(context, renderers).setMediaSourceFactory(DefaultMediaSourceFactory(factory))
+        ExoPlayer.Builder(context, renderers).setMediaSourceFactory(DefaultMediaSourceFactory(dataSource))
             .setLoadControl(loadControl).build().apply {
             trackSelectionParameters = trackSelectionParameters.buildUpon()
                 .setAudioOffloadPreferences(TrackSelectionParameters.AudioOffloadPreferences.Builder()
@@ -193,6 +240,12 @@ internal fun MoviePlayer(api: Emby, playback: Playback, change: (Playback) -> Un
     var altLoading by remember { mutableStateOf(false) }
     var videoDecoder by remember { mutableStateOf("") }
     var audioDecoder by remember { mutableStateOf("") }
+    var prefetch by remember { mutableIntStateOf(0) }
+    var prefetched by remember { mutableStateOf<Pair<String, Pair<Entry, List<Source>>>?>(null) }
+    var imported by remember { mutableStateOf<List<MediaItem.SubtitleConfiguration>>(emptyList()) }
+    var selectImported by remember { mutableStateOf<String?>(null) }
+    var importResume by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     fun openPicker(kind: Picker) {
         resumeAfter = player.playWhenReady
         player.pause()
@@ -210,6 +263,68 @@ internal fun MoviePlayer(api: Emby, playback: Playback, change: (Playback) -> Un
         player.pause()
         picker = null
         switching = entry
+    }
+    fun applySubtitle(setting: Int?, tracks: Tracks = player.currentTracks) {
+        val audio = tracks.available(C.TRACK_TYPE_AUDIO).firstOrNull { it.group.isTrackSelected(it.index) } ?: return
+        val subs = tracks.available(C.TRACK_TYPE_TEXT)
+        val choice = when (val index = setting) {
+            null -> if (preferences.autoSubtitles)
+                chineseTrack(audio.language, subs.map { it.language })?.let { subs[it] } else null
+            -1 -> null
+            else -> tracks.all(C.TRACK_TYPE_TEXT).getOrNull(index)
+                ?.takeIf { it.group.isTrackSupported(it.index) }
+        }
+        val params = player.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, choice == null)
+        if (choice != null) params.setOverrideForType(TrackSelectionOverride(choice.group.mediaTrackGroup, choice.index))
+        else if (setting != -1 && (setting != null || (preferences.autoSubtitles && !audio.language.chinese)))
+            Toast.makeText(context, "未找到匹配的可用字幕", Toast.LENGTH_SHORT).show()
+        player.trackSelectionParameters = params.build()
+    }
+    val subtitlePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) {
+            if (importResume) { importResume = false; player.play() }
+        } else scope.launch {
+            try {
+                val sub = withContext(Dispatchers.IO) { readImportedSubtitle(context, uri) }
+                imported = imported + MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(sub.file))
+                    .setMimeType(sub.mime).setLabel(sub.label).build()
+                selectImported = sub.label
+                Toast.makeText(context, "已导入 ${sub.label.removePrefix("外部字幕 · ")}", Toast.LENGTH_SHORT).show()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                Toast.makeText(context, "导入字幕失败：${(e as? Problem)?.reason ?: "无法读取字幕文件"}",
+                    Toast.LENGTH_SHORT).show()
+                if (importResume) { importResume = false; player.play() }
+            }
+        }
+    }
+    fun pickSubtitle() {
+        importResume = player.playWhenReady
+        player.pause()
+        try { subtitlePicker.launch(arrayOf("*/*")) }
+        catch (e: Exception) {
+            importResume = false
+            player.play()
+            Toast.makeText(context, "没有可用的文件选择器", Toast.LENGTH_SHORT).show()
+        }
+    }
+    LaunchedEffect(imported) {
+        if (imported.isEmpty()) return@LaunchedEffect
+        val media = player.currentMediaItem ?: return@LaunchedEffect
+        player.setMediaItem(media.buildUpon()
+            .setSubtitleConfigurations(externalSubs(api, source) + imported).build(), false)
+    }
+    LaunchedEffect(prefetch) {
+        if (prefetch == 0 || episodes == null) return@LaunchedEffect
+        try {
+            val target = episodes.next() ?: return@LaunchedEffect
+            if (prefetched?.first == target.id) return@LaunchedEffect
+            val fresh = api.detail(target.id)
+            val sources = api.sources(fresh)
+            prefetched = target.id to (fresh to sources)
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { }
     }
     LaunchedEffect(jumpNext) {
         if (!jumpNext) return@LaunchedEffect
@@ -238,8 +353,16 @@ internal fun MoviePlayer(api: Emby, playback: Playback, change: (Playback) -> Un
     LaunchedEffect(switching, retry) {
         val target = switching ?: return@LaunchedEffect
         try {
-            val fresh = api.detail(target.id)
-            val sources = api.sources(fresh)
+            val cached = if (retry == 0) prefetched?.takeIf { it.first == target.id }?.second else null
+            val fresh: Entry
+            val sources: List<Source>
+            if (cached != null) {
+                fresh = cached.first
+                sources = cached.second
+            } else {
+                fresh = api.detail(target.id)
+                sources = api.sources(fresh)
+            }
             ensureActive()
             change(Playback(sources.closestVersion(source), fresh.resumeFrom(target)))
         } catch (e: CancellationException) { throw e }
@@ -343,26 +466,31 @@ internal fun MoviePlayer(api: Emby, playback: Playback, change: (Playback) -> Un
                     Toast.makeText(context, "默认音轨不支持，已切换到兼容音轨", Toast.LENGTH_SHORT).show()
                     return
                 }
-                val audio = audioTracks.firstOrNull { it.group.isTrackSelected(it.index) } ?: return
-                if (audio.format == previousAudio) return
-                previousAudio = audio.format
-                val subs = tracks.available(C.TRACK_TYPE_TEXT)
-                val setting = if (initialSubtitle) source.subtitle else preferences.restore(source).subtitle
-                initialSubtitle = false
-                val choice = when (val index = setting) {
-                    null -> chineseTrack(audio.language, subs.map { it.language })?.let { subs[it] }
-                    -1 -> null
-                    else -> {
-                        tracks.all(C.TRACK_TYPE_TEXT).getOrNull(index)
-                            ?.takeIf { it.group.isTrackSupported(it.index) }
+                val audio = audioTracks.firstOrNull { it.group.isTrackSelected(it.index) }
+                if (audio != null && audio.format != previousAudio) {
+                    previousAudio = audio.format
+                    val setting = if (initialSubtitle) source.subtitle else preferences.restore(source).subtitle
+                    initialSubtitle = false
+                    applySubtitle(setting, tracks)
+                }
+                val pending = selectImported
+                if (pending != null) {
+                    val pick = tracks.all(C.TRACK_TYPE_TEXT).lastOrNull { it.format.label == pending }
+                    if (pick != null && pick.group.isTrackSupported(pick.index)) {
+                        val params = player.trackSelectionParameters.buildUpon()
+                            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                            .setOverrideForType(TrackSelectionOverride(pick.group.mediaTrackGroup, pick.index))
+                        source.audio?.let { tracks.all(C.TRACK_TYPE_AUDIO).getOrNull(it) }
+                            ?.takeIf { it.group.isTrackSupported(it.index) }?.let {
+                                params.clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                                    .setOverrideForType(TrackSelectionOverride(it.group.mediaTrackGroup, it.index))
+                            }
+                        player.trackSelectionParameters = params.build()
+                        selectImported = null
+                        if (importResume) { importResume = false; player.play() }
                     }
                 }
-                val params = player.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_TEXT)
-                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, choice == null)
-                if (choice != null) params.setOverrideForType(TrackSelectionOverride(choice.group.mediaTrackGroup, choice.index))
-                else if (setting != -1 && (setting != null || !audio.language.chinese))
-                    Toast.makeText(context, "未找到匹配的可用字幕", Toast.LENGTH_SHORT).show()
-                player.trackSelectionParameters = params.build()
             }
             override fun onPlaybackStateChanged(state: Int) {
                 waiting = state == Player.STATE_BUFFERING
@@ -374,6 +502,7 @@ internal fun MoviePlayer(api: Emby, playback: Playback, change: (Playback) -> Un
                     started = true
                     preferences.source(item, sourceKey(source))
                     report("")
+                    prefetch++
                 }
                 if (state == Player.STATE_ENDED) {
                     report("/Stopped")
@@ -488,7 +617,11 @@ internal fun MoviePlayer(api: Emby, playback: Playback, change: (Playback) -> Un
                 cancelled = false
             }, { openPicker(Picker.VERSION) },
                 if (episodes == null) null else ({ openPicker(Picker.EPISODE) }),
-                if (episodes == null) null else ({ jumpNext = true }), close)
+                if (episodes == null) null else ({ jumpNext = true }),
+                { enabled ->
+                    preferences.autoSubtitles = enabled
+                    applySubtitle(if (enabled) preferences.restore(source).subtitle else source.subtitle)
+                }, ::pickSubtitle, close)
         } else if (altLoading) {
             BackHandler { close() }
             Column(Modifier.align(Alignment.Center).background(Night, TileShape).padding(18.dp),
@@ -624,7 +757,8 @@ private fun ExoPlayer.nextTrack(type: Int, source: Source, preferences: WatchPre
 private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed: String, waiting: Boolean,
                      preferences: WatchPreferences, autoplay: Boolean, viaHelper: Boolean,
                      videoDecoder: String, audioDecoder: String, setAutoplay: (Boolean) -> Unit,
-                     pickVersion: () -> Unit, pickEpisode: (() -> Unit)?, nextEpisode: (() -> Unit)?, close: () -> Unit) {
+                     pickVersion: () -> Unit, pickEpisode: (() -> Unit)?, nextEpisode: (() -> Unit)?,
+                     setAutoSubtitles: (Boolean) -> Unit, importSubtitle: () -> Unit, close: () -> Unit) {
     val context = LocalContext.current
     val store = remember { SessionStore(context.applicationContext) }
     val focus = remember { FocusRequester() }
@@ -641,6 +775,7 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
     var subtitleSize by remember { mutableIntStateOf(store.subtitleSize) }
     var subtitleStyle by remember { mutableIntStateOf(store.subtitleStyle) }
     var subtitlePosition by remember { mutableIntStateOf(store.subtitlePosition) }
+    var autoSubtitles by remember { mutableStateOf(preferences.autoSubtitles) }
     var diag by remember { mutableStateOf("") }
     LaunchedEffect(settings) {
         if (!settings) return@LaunchedEffect
@@ -814,6 +949,7 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
             }
         }
         if (settings) {
+            BackHandler { settings = false; show() }
             fun dismiss() { settings = false; show() }
             AlertDialog(onDismissRequest = { dismiss() },
                 title = { Text("播放设置", color = Color.White) },
@@ -821,9 +957,15 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
                     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(source.label, color = Dim, maxLines = 2)
                         TvButton("切换版本", compact = true) { dismiss(); pickVersion() }
+                        TvButton("导入外部字幕", compact = true) { dismiss(); importSubtitle() }
                         Text("播放速度  ${player.playbackParameters.speed} ×", color = Dim)
                         if (pickEpisode != null) TvButton("自动连播   " + if (autoplay) "开启" else "关闭",
                             compact = true) { setAutoplay(!autoplay) }
+                        TvButton("自动中文字幕   " + if (autoSubtitles) "开启" else "永久关闭", compact = true) {
+                            autoSubtitles = !autoSubtitles
+                            setAutoSubtitles(autoSubtitles)
+                        }
+                        Text("永久关闭后所有影片默认不自动开启字幕，仍可手动选择字幕。", color = Dim, fontSize = 13.sp)
                         TvButton("字幕大小   $subtitleSize%", compact = true) {
                             subtitleSize = when (subtitleSize) { 100 -> 125; 125 -> 150; 150 -> 75; else -> 100 }
                             store.subtitleSize = subtitleSize

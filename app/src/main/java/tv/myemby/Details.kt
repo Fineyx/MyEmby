@@ -98,7 +98,10 @@ fun Details(api: Emby, loader: ImageLoader, entry: Entry, back: () -> Unit,
         }
         ChoiceDialog(choosing, choices, current, { choosing = "" }) { index ->
             when (choosing) {
-                "版本" -> version = index
+                "版本" -> {
+                    version = index
+                    api.watch?.source(item, sourceKey(sources[index]))
+                }
                 "音轨" -> {
                     audio = if (index == 0) null else index - 1
                     api.watch?.audio(source, audio)

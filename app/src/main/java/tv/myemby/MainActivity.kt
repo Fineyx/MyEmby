@@ -197,6 +197,9 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
     var helperBusy by remember { mutableStateOf(false) }
     var matchRate by remember { mutableStateOf(store.matchRate) }
     var seekStep by remember { mutableStateOf(store.seekStep) }
+    var mediaCache by remember { mutableStateOf(store.mediaCache) }
+    var autoSubtitles by remember { mutableStateOf(api.watch?.autoSubtitles ?: true) }
+    var cacheSize by remember { mutableStateOf(0L) }
     var notice by remember { mutableStateOf("") }
     fun back() { if (stack.size > 1) stack.removeAt(stack.lastIndex) }
     fun open(item: Entry) {
@@ -215,7 +218,10 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
             helperBusy = false
             matchRate = store.matchRate
             seekStep = store.seekStep
+            mediaCache = store.mediaCache
+            autoSubtitles = api.watch?.autoSubtitles ?: true
             notice = ""
+            cacheSize = withContext(Dispatchers.IO) { MediaCache.size(context.applicationContext) }
         }
     }
     val playing = playback
@@ -240,7 +246,7 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
             else {
                 val saveFocus = remember { FocusRequester() }
                 LaunchedEffect(Unit) { withFrameNanos { }; saveFocus.requestFocus() }
-                Column(Modifier.width(520.dp).verticalScroll(rememberScrollState()),
+                Column(Modifier.width(520.dp).heightIn(max = 680.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 val settingsScope = rememberCoroutineScope()
                 Text("MyEmby TV   v${BuildConfig.VERSION_NAME}\n${api.session.server.removeSuffix("/emby")}\n原画直放  ·  外语自动选择中文字幕", color = Dim)
@@ -324,6 +330,19 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
                 Text("开启后播放 24 帧等影片会自动切换到匹配的显示刷新率，画面异常时可关闭。",
                     color = Dim, fontSize = 13.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TvButton("硬盘预缓冲：${if (mediaCache) "开" else "关"}", compact = true) {
+                        mediaCache = !mediaCache
+                        store.mediaCache = mediaCache
+                    }
+                    TvButton("自动中文字幕：${if (autoSubtitles) "开" else "永久关闭"}", compact = true) {
+                        autoSubtitles = !autoSubtitles
+                        api.watch?.autoSubtitles = autoSubtitles
+                    }
+                }
+                Text("硬盘预缓冲会把播放过的数据缓存到本地（最多 512 MB），回退和重试更快；关闭后不写入本地缓存。" +
+                    "自动中文字幕永久关闭后，所有影片默认不自动开启字幕，仍可手动选择字幕。",
+                    color = Dim, fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     TvButton("清空搜索历史", compact = true) {
                         store.clearSearchHistory()
                         notice = "已清空搜索历史"
@@ -333,6 +352,13 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
                             loader.memoryCache?.clear()
                             loader.diskCache?.clear()
                             notice = "已清除图片缓存"
+                        }
+                    }
+                    TvButton("清除媒体缓存（${cacheSize / 1024 / 1024} MB）", compact = true) {
+                        settingsScope.launch {
+                            withContext(Dispatchers.IO) { MediaCache.clear(context.applicationContext) }
+                            cacheSize = 0
+                            notice = "已清除媒体缓存"
                         }
                     }
                 }

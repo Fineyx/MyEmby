@@ -75,6 +75,10 @@ class SessionStore(context: Context) {
         get() = prefs.getInt("seek_step", 10)
         set(value) = prefs.edit().putInt("seek_step", value).apply()
 
+    var mediaCache: Boolean
+        get() = prefs.getBoolean("media_cache", true)
+        set(value) = prefs.edit().putBoolean("media_cache", value).apply()
+
     var subtitleSize: Int
         get() = prefs.getInt("subtitle_size", 100)
         set(value) = prefs.edit().putInt("subtitle_size", value).apply()
