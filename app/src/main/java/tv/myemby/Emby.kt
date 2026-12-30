@@ -60,8 +60,10 @@ data class Source(val raw: JSONObject, val item: Entry, val playId: String,
         .filterNot { it.isNullOrBlank() }.distinct().joinToString(" · ")
 }
 
-class Emby(val session: Session, device: String, val watch: WatchPreferences? = null) {
+class Emby(val session: Session, device: String, val watch: WatchPreferences? = null,
+           val decoders: DeviceDecoders? = null) {
     @Volatile var helper: String = ""
+    @Volatile var helperEnabled: Boolean = true
     val progress = ProgressSync { event, body ->
         request("/Sessions/Playing$event", body)
     }
@@ -152,21 +154,28 @@ class Emby(val session: Session, device: String, val watch: WatchPreferences? = 
         list("/Shows/$series/Episodes?UserId=$user&SeasonId=$season&Fields=Overview&StartIndex=$offset&Limit=30")
 
     fun image(id: String, kind: String, width: Int) = "$root/Items/$id/Images/$kind?MaxWidth=$width"
+    fun videoSupported(s: Source) = decoders?.videoSupported(s) ?: true
+    fun audioSupported(s: Source) = decoders?.let { d ->
+        s.audioTracks.isEmpty() || s.audioTracks.any(d::audioSupported)
+    } ?: true
+    private fun playable(s: Source) = videoSupported(s) && audioSupported(s)
+
     suspend fun sources(item: Entry): List<Source> {
         val data = request("/Items/${item.id}/PlaybackInfo?UserId=$user",
             JSONObject().put("EnableTranscoding", false).put("EnableDirectPlay", true))
-        return data.getJSONArray("MediaSources").objects().filter {
+        val mapped = data.getJSONArray("MediaSources").objects().filter {
             it.optBoolean("SupportsDirectPlay") && it.optString("Container").matches(Regex("[a-zA-Z0-9]+"))
         }.map {
             val source = Source(it, item, data.optString("PlaySessionId"))
             watch?.restore(source) ?: source
         }
-            .let(::clearestFirst)
+        val ordered = orderSources(mapped, ::videoSupported, ::audioSupported) { decoders?.hardwareVideo(it) ?: false }
+        return applySourcePreference(ordered, watch?.source(item), ::playable)
             .ifEmpty { throw Problem("没有可直放的版本，请换一部影片") }
     }
 
     private fun viaHelper(direct: String, endpoint: String): String {
-        val base = helper
+        val base = if (helperEnabled) helper else ""
         if (base.isEmpty()) return direct
         return (base.trimEnd('/') + "/" + endpoint).toHttpUrl().newBuilder()
             .addQueryParameter("url", direct).build().toString()

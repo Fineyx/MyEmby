@@ -51,6 +51,9 @@ class WatchPreferences(context: Context, session: Session) {
         get() = prefs.getBoolean(account + "autoplay", true)
         set(value) = prefs.edit().putBoolean(account + "autoplay", value).apply()
 
+    fun source(item: Entry): String? = prefs.getString(key(item) + ":source", null)
+    fun source(item: Entry, value: String) = prefs.edit().putString(key(item) + ":source", value).apply()
+
     fun speed(item: Entry) = prefs.getFloat(key(item) + ":rate", 1f)
     fun speed(item: Entry, rate: Float) = prefs.edit().putFloat(key(item) + ":rate", rate).apply()
 

@@ -15,6 +15,7 @@ import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -38,7 +39,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Text
 import coil.ImageLoader
-import coil.request.CachePolicy
+import coil.disk.DiskCache
 import kotlinx.coroutines.*
 
 val Night = Color(0xFF07111F)
@@ -66,8 +67,8 @@ class MainActivity : ComponentActivity() {
                     if (ready && current == null) Login(store) { session = it }
                     if (current != null) {
                         val api = remember(current) {
-                            Emby(current, store.device, WatchPreferences(applicationContext, current))
-                                .also { it.helper = store.helper }
+                            Emby(current, store.device, WatchPreferences(applicationContext, current), DeviceDecoders(applicationContext))
+                                .also { it.helper = store.helper; it.helperEnabled = store.helperEnabled }
                         }
                         Browser(api, store) {
                             store.clear()
@@ -94,8 +95,8 @@ fun Action(label: String, modifier: Modifier = Modifier, active: Boolean = false
 
 @Composable
 private fun Login(store: SessionStore, onLogin: (Session) -> Unit) {
-    var server by remember { mutableStateOf("") }
-    var user by remember { mutableStateOf("") }
+    var server by remember { mutableStateOf(store.lastServer) }
+    var user by remember { mutableStateOf(store.lastUser) }
     var password by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -121,13 +122,20 @@ private fun Login(store: SessionStore, onLogin: (Session) -> Unit) {
         }
         Column(Modifier.weight(1.25f).verticalScroll(rememberScrollState()).padding(vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            val nextField = KeyboardActions(
+                onNext = { manager.moveFocus(FocusDirection.Down) },
+                onDone = { manager.moveFocus(FocusDirection.Down) })
             OutlinedTextField(server, { server = it }, field, singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                keyboardActions = nextField,
                 label = { Text("服务器地址", color = Color.White) },
                 placeholder = { Text("https://media.example.com", color = Dim) })
             OutlinedTextField(user, { user = it }, field.focusRequester(focus),
-                singleLine = true, label = { Text("用户名", color = Color.White) })
+                singleLine = true, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                keyboardActions = nextField, label = { Text("用户名", color = Color.White) })
             OutlinedTextField(password, { password = it }, field, singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                keyboardActions = nextField,
                 visualTransformation = PasswordVisualTransformation(),
                 label = { Text("密码", color = Color.White) })
             if (error.isNotEmpty()) Text(error, color = Color(0xFFFFB4AA))
@@ -137,7 +145,10 @@ private fun Login(store: SessionStore, onLogin: (Session) -> Unit) {
                     error = ""
                     try {
                         if (user.isBlank()) throw Problem("请输入用户名")
-                        val api = Emby(Session(serverRoot(server), "", ""), store.device)
+                        val root = serverRoot(server)
+                        store.lastServer = root
+                        store.lastUser = user.trim()
+                        val api = Emby(Session(root, "", ""), store.device)
                         val result = api.login(user.trim(), password)
                         withContext(Dispatchers.IO) { store.save(result) }
                         password = ""
@@ -169,27 +180,35 @@ private class Page(val mode: String, val parent: Entry? = null) {
 @Composable
 private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
     val context = LocalContext.current
-    val loader = remember { ImageLoader.Builder(context).okHttpClient(api.http)
-        .diskCachePolicy(CachePolicy.DISABLED).build() }
+    val loader = remember {
+        val disk = DiskCache.Builder().directory(context.cacheDir.resolve("images"))
+            .maxSizeBytes(100L * 1024 * 1024).build()
+        ImageLoader.Builder(context).okHttpClient(api.http).diskCache(disk).build()
+    }
     DisposableEffect(loader) { onDispose { loader.shutdown() } }
     val stack = remember { mutableStateListOf(Page("首页")) }
     val page = stack.last()
     var playback by remember { mutableStateOf<Pair<Source, Long>?>(null) }
     var playToken by remember { mutableIntStateOf(0) }
     var playAttempt by remember { mutableIntStateOf(0) }
+    var playFallback by remember { mutableIntStateOf(0) }
     var settings by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf(false) }
     var helperInput by remember { mutableStateOf("") }
     var helperMsg by remember { mutableStateOf("") }
     var helperBusy by remember { mutableStateOf(false) }
+    var matchRate by remember { mutableStateOf(store.matchRate) }
+    var seekStep by remember { mutableStateOf(store.seekStep) }
+    var notice by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     fun back() { if (stack.size > 1) stack.removeAt(stack.lastIndex) }
     fun open(item: Entry) {
         stack.add(Page(if (item.type == "Series") "选集" else "详情", item))
     }
-    fun play(source: Source, ms: Long, attempt: Int = 0) {
+    fun play(source: Source, ms: Long, attempt: Int = 0, fallback: Int = 0) {
         playback = source to ms
         playAttempt = attempt
+        playFallback = fallback
         playToken++
     }
     BackHandler(stack.size > 1 && playback == null) { back() }
@@ -199,14 +218,17 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
             helperInput = api.helper
             helperMsg = ""
             helperBusy = false
+            matchRate = store.matchRate
+            seekStep = store.seekStep
+            notice = ""
         }
     }
     val playing = playback
     if (playing != null) {
         key(playing.first.item.id, playing.first.id, playing.first.playId, playToken) {
-            MoviePlayer(api, playing.first, playing.second, playAttempt, { next, startAt, attempt ->
+            MoviePlayer(api, playing.first, playing.second, playAttempt, playFallback, { next, startAt, attempt, fallback ->
                 if (page.mode == "详情" && page.parent?.id != next.item.id) stack[stack.lastIndex] = Page("详情", next.item)
-                play(next, startAt, attempt)
+                play(next, startAt, attempt, fallback)
             }) {
                 stack.first().loaded = false
                 playback = null
@@ -218,7 +240,10 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
         title = { Text(if (confirm) "退出当前账号？" else "设置", color = Color.White) },
         text = {
             if (confirm) Text("此设备将清除登录信息", color = Dim)
-            else Column(Modifier.width(520.dp).verticalScroll(rememberScrollState()),
+            else {
+                val saveFocus = remember { FocusRequester() }
+                LaunchedEffect(Unit) { withFrameNanos { }; saveFocus.requestFocus() }
+                Column(Modifier.width(520.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("MyEmby TV   v${BuildConfig.VERSION_NAME}\n${api.session.server.removeSuffix("/emby")}\n原画直放  ·  外语自动选择中文字幕", color = Dim)
                 Spacer(Modifier.height(2.dp))
@@ -236,16 +261,20 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
                         else -> false
                     }
                 }, singleLine = true, label = { Text("Helper 地址", color = Color.White) },
-                    placeholder = { Text("http://192.168.1.20:8099", color = Dim) })
+                    placeholder = { Text("http://192.168.1.20:8099", color = Dim) },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { manager.moveFocus(FocusDirection.Down) }))
                 val good = helperMsg == "已关闭 Helper" || helperMsg.startsWith("Helper 连接成功")
                 Text(when {
                     helperBusy -> "测试中…"
                     helperMsg.isNotEmpty() -> helperMsg
-                    api.helper.isNotEmpty() -> "已启用：${api.helper}"
+                    api.helper.isNotEmpty() && api.helperEnabled -> "已启用：${api.helper}"
+                    api.helper.isNotEmpty() -> "Helper 连接失败，当前直连：${api.helper}"
                     else -> "未启用，播放直连 Emby"
                 }, color = if (helperMsg.isEmpty() || good) Dim else Color(0xFFFFB4AA), fontSize = 14.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TvButton(if (helperBusy) "测试中…" else "保存并测试", active = true, compact = true) {
+                    TvButton(if (helperBusy) "测试中…" else "保存并测试", Modifier.focusRequester(saveFocus),
+                        active = true, compact = true) {
                         if (!helperBusy) scope.launch {
                             helperBusy = true
                             helperMsg = ""
@@ -253,14 +282,18 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
                                 val value = helperInput.trim()
                                 if (value.isEmpty()) {
                                     api.helper = ""
+                                    api.helperEnabled = true
                                     store.helper = ""
+                                    store.helperEnabled = true
                                     helperInput = ""
                                     helperMsg = "已关闭 Helper"
                                 } else {
                                     val normalized = helperRoot(value)
                                     helperMsg = api.testHelper(normalized)
                                     api.helper = normalized
+                                    api.helperEnabled = true
                                     store.helper = normalized
+                                    store.helperEnabled = true
                                     helperInput = normalized
                                 }
                             } catch (e: Exception) {
@@ -271,12 +304,41 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
                     TvButton("关闭 Helper", compact = true) {
                         if (!helperBusy) {
                             api.helper = ""
+                            api.helperEnabled = true
                             store.helper = ""
+                            store.helperEnabled = true
                             helperInput = ""
                             helperMsg = "已关闭 Helper"
                         }
                     }
                 }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TvButton("匹配视频帧率：${if (matchRate) "开" else "关"}", compact = true) {
+                        matchRate = !matchRate
+                        store.matchRate = matchRate
+                    }
+                    TvButton("快进步长：${seekStep} 秒", compact = true) {
+                        seekStep = if (seekStep == 10) 30 else 10
+                        store.seekStep = seekStep
+                    }
+                }
+                Text("开启后播放 24 帧等影片会自动切换到匹配的显示刷新率，画面异常时可关闭。",
+                    color = Dim, fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TvButton("清空搜索历史", compact = true) {
+                        store.clearSearchHistory()
+                        notice = "已清空搜索历史"
+                    }
+                    TvButton("清除图片缓存", compact = true) {
+                        scope.launch {
+                            loader.memoryCache?.clear()
+                            loader.diskCache?.clear()
+                            notice = "已清除图片缓存"
+                        }
+                    }
+                }
+                if (notice.isNotEmpty()) Text(notice, color = Mint, fontSize = 13.sp)
+            }
             }
         },
         confirmButton = { TvButton(if (confirm) "确认退出" else "退出登录") {
@@ -304,11 +366,15 @@ private fun Shelf(api: Emby, loader: ImageLoader, page: Page, open: (Entry) -> U
     val home = page.mode == "首页"
     val search = page.mode == "搜索"
     val scope = rememberCoroutineScope()
+    val manager = LocalFocusManager.current
+    val context = LocalContext.current
+    val store = remember { SessionStore(context.applicationContext) }
     val start = remember { FocusRequester() }
     val inputFocus = remember { FocusRequester() }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     var input by remember { mutableStateOf(page.term) }
+    var history by remember { mutableStateOf(emptyList<String>()) }
     var views by remember { mutableStateOf(emptyList<Entry>()) }
     var picking by remember { mutableStateOf(false) }
     val lastView = page.view
@@ -338,10 +404,27 @@ private fun Shelf(api: Emby, loader: ImageLoader, page: Page, open: (Entry) -> U
                 if (reset) {
                     page.selected = page.entries.find { it.id == page.selected?.id } ?: page.entries.firstOrNull()
                     if (page.restore?.let { it !in ids } == true) page.restore = null
+                    if (search) page.restore = page.entries.firstOrNull()?.id
                 }
             } catch (e: Exception) { error = e.hint() }
             finally { busy = false }
         }
+    }
+    fun submitSearch() {
+        val term = input.trim()
+        if (busy || term.isEmpty()) return
+        store.addSearch(term)
+        history = store.searchHistory()
+        page.term = term
+        load(true)
+    }
+    LaunchedEffect(search) { if (search) history = store.searchHistory() }
+    LaunchedEffect(search, input) {
+        if (!search) return@LaunchedEffect
+        val term = input.trim()
+        if (term.isEmpty() || term == page.term) return@LaunchedEffect
+        delay(700)
+        submitSearch()
     }
     LaunchedEffect(Unit) {
         if (page.restore == null || !page.loaded) {
@@ -377,12 +460,38 @@ private fun Shelf(api: Emby, loader: ImageLoader, page: Page, open: (Entry) -> U
                 Home(api, loader, page, hero, ::detail, play)
                 return@Column
             }
-            if (search) Row(Modifier.fillMaxWidth().padding(horizontal = 26.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedTextField(input, { input = it }, Modifier.weight(1f).focusRequester(inputFocus),
-                    singleLine = true, placeholder = { Text("输入片名", color = Dim) })
-                TvButton("搜索", icon = Icons.Default.Search) {
-                    if (!busy && input.isNotBlank()) { page.term = input.trim(); load(true) }
+            if (search) Column {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 26.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(input, { input = it }, Modifier.weight(1f).focusRequester(inputFocus).onPreviewKeyEvent {
+                        when (it.key) {
+                            Key.DirectionDown, Key.DirectionUp -> {
+                                if (it.type == KeyEventType.KeyDown)
+                                    manager.moveFocus(if (it.key == Key.DirectionDown) FocusDirection.Down else FocusDirection.Up)
+                                true
+                            }
+                            else -> false
+                        }
+                    }, singleLine = true, placeholder = { Text("输入片名", color = Dim) },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { submitSearch() }, onDone = { submitSearch() }))
+                    TvButton("搜索", icon = Icons.Default.Search) { submitSearch() }
+                }
+                if (input.isBlank() && history.isNotEmpty()) LazyRow(
+                    Modifier.fillMaxWidth().padding(horizontal = 26.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(history) { term ->
+                        TvButton(term, compact = true) {
+                            input = term
+                            submitSearch()
+                        }
+                    }
+                    item {
+                        TvButton("清空记录", compact = true, transparent = true) {
+                            store.clearSearchHistory()
+                            history = emptyList()
+                        }
+                    }
                 }
             } else if (!home) Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {

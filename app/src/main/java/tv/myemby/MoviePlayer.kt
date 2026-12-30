@@ -2,6 +2,9 @@
 
 package tv.myemby
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.SystemClock
@@ -46,9 +49,11 @@ import androidx.media3.common.*
 import androidx.media3.datasource.*
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import androidx.tv.material3.Text
 import kotlinx.coroutines.*
@@ -99,8 +104,8 @@ private fun Tracks.available(type: Int) = all(type).filter { it.group.isTrackSup
 private fun Source.subtitleOrder() = subtitles.indices.sortedBy { subtitles[it].optBoolean("IsExternal") }
 
 @Composable
-fun MoviePlayer(api: Emby, source: Source, start: Long, attempt: Int = 0,
-                change: (Source, Long, Int) -> Unit, close: () -> Unit) {
+fun MoviePlayer(api: Emby, source: Source, start: Long, attempt: Int = 0, fallback: Int = 0,
+                change: (Source, Long, Int, Int) -> Unit, close: () -> Unit) {
     val context = LocalContext.current
     val preferences = requireNotNull(api.watch)
     val item = source.item
@@ -116,13 +121,48 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, attempt: Int = 0,
         val buffer = bufferPlan(source.video?.optLong("BitRate") ?: 0L)
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(buffer.first, buffer.second, 2_000, 4_000).build()
-        ExoPlayer.Builder(context).setMediaSourceFactory(DefaultMediaSourceFactory(factory))
+        val renderers = DefaultRenderersFactory(context).setEnableDecoderFallback(true)
+        ExoPlayer.Builder(context, renderers).setMediaSourceFactory(DefaultMediaSourceFactory(factory))
             .setLoadControl(loadControl).build().apply {
+            trackSelectionParameters = trackSelectionParameters.buildUpon()
+                .setAudioOffloadPreferences(TrackSelectionParameters.AudioOffloadPreferences.Builder()
+                    .setAudioOffloadMode(TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED)
+                    .build()).build()
             setAudioAttributes(AudioAttributes.DEFAULT, true)
             setHandleAudioBecomingNoisy(true)
             setPlaybackSpeed(preferences.speed(item))
             setMediaItem(MediaItem.Builder().setUri(api.stream(source))
                 .setSubtitleConfigurations(externalSubs(api, source)).build(), start)
+        }
+    }
+    val activity = remember(context) { context.findActivity() }
+    val originalMode = remember { activity?.windowManager?.defaultDisplay?.mode?.modeId }
+    LaunchedEffect(source) {
+        if (!SessionStore(context.applicationContext).matchRate) return@LaunchedEffect
+        val act = activity ?: return@LaunchedEffect
+        val video = source.video ?: return@LaunchedEffect
+        val rate = video.optDouble("RealFrameRate").takeIf { it > 0 }?.toFloat()
+            ?: video.optDouble("AverageFrameRate").takeIf { it > 0 }?.toFloat() ?: return@LaunchedEffect
+        val mode = bestDisplayMode(act, rate, video.optInt("Width"), video.optInt("Height")) ?: return@LaunchedEffect
+        if (mode.modeId != act.windowManager.defaultDisplay.mode?.modeId) {
+            runCatching {
+                val attrs = act.window.attributes
+                attrs.preferredDisplayModeId = mode.modeId
+                act.window.attributes = attrs
+            }
+        }
+    }
+    DisposableEffect(activity) {
+        onDispose {
+            val act = activity ?: return@onDispose
+            val id = originalMode ?: return@onDispose
+            runCatching {
+                val attrs = act.window.attributes
+                if (attrs.preferredDisplayModeId != id) {
+                    attrs.preferredDisplayModeId = id
+                    act.window.attributes = attrs
+                }
+            }
         }
     }
     var speed by remember { mutableStateOf("↓ — KB/s") }
@@ -131,6 +171,7 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, attempt: Int = 0,
     var view by remember { mutableStateOf<PlayerView?>(null) }
     var ended by remember { mutableStateOf(false) }
     var picker by remember { mutableStateOf(false) }
+    var jumpNext by remember { mutableStateOf(false) }
     var resumeAfter by remember { mutableStateOf(false) }
     var autoplay by remember { mutableStateOf(preferences.autoplay) }
     var countdown by remember { mutableIntStateOf(0) }
@@ -145,7 +186,10 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, attempt: Int = 0,
     var retryCode by remember { mutableIntStateOf(0) }
     var retryStatus by remember { mutableIntStateOf(0) }
     var retryNote by remember { mutableStateOf("") }
+    var retryDetail by remember { mutableStateOf("") }
+    var retryStamp by remember { mutableLongStateOf(0L) }
     var failureCode by remember { mutableIntStateOf(0) }
+    var failureDetail by remember { mutableStateOf("") }
     var alternative by remember { mutableStateOf<Source?>(null) }
     var altLoading by remember { mutableStateOf(false) }
     var videoDecoder by remember { mutableStateOf("") }
@@ -162,6 +206,16 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, attempt: Int = 0,
         player.pause()
         picker = false
         switching = entry
+    }
+    LaunchedEffect(jumpNext) {
+        if (!jumpNext) return@LaunchedEffect
+        try {
+            val target = episodes?.next()
+            if (target == null) Toast.makeText(context, "已经是最后一集", Toast.LENGTH_SHORT).show()
+            else choose(target)
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { switchError = e.hint() }
+        jumpNext = false
     }
     LaunchedEffect(nearEnd, autoplay, cancelled, ended, switching, picker, retry) {
         if (switching != null || picker) return@LaunchedEffect
@@ -184,7 +238,7 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, attempt: Int = 0,
             val sources = api.sources(fresh)
             val match = sources.find { it.quality == source.quality && it.video?.optString("Codec") == source.video?.optString("Codec") }
             ensureActive()
-            change(match ?: sources.first(), target.resume, 0)
+            change(match ?: sources.first(), target.resume, 0, 0)
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { switchError = e.hint() }
     }
@@ -192,14 +246,25 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, attempt: Int = 0,
         if (retryTrigger == 0) return@LaunchedEffect
         delay(1000L shl (retryCount - 1))
         try {
-            if (retryStatus in setOf(401, 403, 404, 410) || retryCode == 2004) {
+            val helperActive = api.helper.isNotEmpty() && api.helperEnabled
+            val helperFallback = helperActive && retryCount == 1
+            if (helperFallback) {
+                api.helperEnabled = false
+                SessionStore(context.applicationContext).helperEnabled = false
+                retryNote = "Helper 连接失败，正在切换直连…"
+                retryDetail = ""
+                Toast.makeText(context, "Helper 连接失败，已切换为直连重试", Toast.LENGTH_SHORT).show()
+                delay(300)
+            }
+            if (helperFallback || retryStatus in setOf(401, 403, 404, 410) || retryCode == 2004) {
                 val fresh = api.detail(item.id)
                 val sources = api.sources(fresh)
                 val next = sources.find { it.id == source.id }
                     ?: sources.find { it.quality == source.quality && it.video?.optString("Codec") == source.video?.optString("Codec") }
                     ?: sources.first()
                 retryNote = ""
-                change(next, player.currentPosition, retryCount)
+                retryDetail = ""
+                change(next, player.currentPosition, retryCount, fallback)
             } else {
                 player.prepare()
             }
@@ -208,17 +273,26 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, attempt: Int = 0,
             retryCount = 0
             retryTrigger = 0
             retryNote = ""
+            retryDetail = ""
             failureCode = 0
+            failureDetail = "错误码 0 · " + (if (api.helper.isNotEmpty() && api.helperEnabled) "经 Helper" else "直连")
             failure = "读取视频失败，请检查网络或重新进入详情页"
         }
     }
-    LaunchedEffect(failureCode) {
-        if (failureCode !in 4001..4999) return@LaunchedEffect
+    LaunchedEffect(failure) {
+        if (failure.isEmpty()) return@LaunchedEffect
         altLoading = true
+        alternative = null
         try {
             val fresh = api.detail(item.id)
             val sources = api.sources(fresh)
-            alternative = recommendSource(sources, source)
+            val alt = recommendSource(sources, source)
+            alternative = alt
+            if (fallback == 0 && alt != null && shouldAutoSwitch(source, alt)) {
+                Toast.makeText(context, "当前片源无法播放，已切换到 ${alt.label}", Toast.LENGTH_SHORT).show()
+                change(alt, 0, 0, 1)
+                return@LaunchedEffect
+            }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { alternative = null }
         finally { altLoading = false }
@@ -245,6 +319,7 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, attempt: Int = 0,
         val listener = object : Player.Listener {
             var previousAudio: Format? = null
             var audioApplied = false
+            var audioFallback = false
             var initialSubtitle = true
             override fun onTracksChanged(tracks: Tracks) {
                 val audioTracks = tracks.available(C.TRACK_TYPE_AUDIO)
@@ -258,6 +333,14 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, attempt: Int = 0,
                         return
                     }
                     if (preferred == null) Toast.makeText(context, "音轨不可用，使用默认音轨", Toast.LENGTH_SHORT).show()
+                }
+                if (!audioFallback && audioTracks.isNotEmpty() && audioTracks.none { it.group.isTrackSelected(it.index) }) {
+                    audioFallback = true
+                    val pick = audioTracks.first()
+                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                        .setOverrideForType(TrackSelectionOverride(pick.group.mediaTrackGroup, pick.index)).build()
+                    Toast.makeText(context, "默认音轨不支持，已切换到兼容音轨", Toast.LENGTH_SHORT).show()
+                    return
                 }
                 val audio = audioTracks.firstOrNull { it.group.isTrackSelected(it.index) } ?: return
                 if (audio.format == previousAudio) return
@@ -283,12 +366,12 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, attempt: Int = 0,
             override fun onPlaybackStateChanged(state: Int) {
                 waiting = state == Player.STATE_BUFFERING
                 if (state == Player.STATE_READY) {
-                    retryCount = 0
-                    retryTrigger = 0
                     retryNote = ""
+                    retryDetail = ""
                 }
                 if (state == Player.STATE_READY && !started) {
                     started = true
+                    preferences.source(item, sourceKey(source))
                     report("")
                 }
                 if (state == Player.STATE_ENDED) {
@@ -307,21 +390,31 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, attempt: Int = 0,
             }
             override fun onPlayerError(error: PlaybackException) {
                 waiting = false
+                val status = httpStatus(error)
+                val route = if (api.helper.isNotEmpty() && api.helperEnabled) "经 Helper" else "直连"
+                val detail = listOfNotNull(status.takeIf { it > 0 }?.let { "HTTP $it" },
+                    "错误码 ${error.errorCode}", route).joinToString(" · ")
                 if (error.errorCode in 2000..2999 && retryCount < 3) {
                     retryCount++
                     retryTrigger++
                     retryCode = error.errorCode
-                    retryStatus = httpStatus(error)
+                    retryStatus = status
+                    retryStamp = SystemClock.elapsedRealtime()
                     retryNote = "网络异常，正在重连（$retryCount/3）…"
+                    retryDetail = detail
                     return
                 }
                 retryNote = ""
+                retryDetail = ""
                 failureCode = error.errorCode
+                failureDetail = detail
+                altLoading = true
+                alternative = null
                 failure = when (error.errorCode) {
                     in 4001..4999 -> "设备无法解码这个版本，请尝试较低分辨率或 H.264 版本"
                     in 2000..2999 -> "读取视频失败，请检查网络或重新进入详情页"
                     else -> "无法直放，请尝试其他版本"
-                } + " · ${error.errorCode}"
+                }
             }
         }
         val analytics = object : AnalyticsListener {
@@ -349,6 +442,10 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, attempt: Int = 0,
                 val now = SystemClock.elapsedRealtime()
                 speed = speedLabel(meter.bytes.getAndSet(0), now - last)
                 last = now
+                if (player.playbackState == Player.STATE_READY && retryCount > 0 && now - retryStamp > 30_000) {
+                    retryCount = 0
+                    retryTrigger = 0
+                }
                 if (player.isPlaying && now - lastReport >= 10000) report(reason = "TimeUpdate")
                 if (episodes != null && player.duration > 0) {
                     val remaining = player.duration - player.currentPosition
@@ -382,7 +479,8 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, attempt: Int = 0,
             }
         }, modifier = Modifier.fillMaxSize())
         if (failure.isEmpty()) {
-            Controls(player, view, source, speed, waiting, preferences, autoplay, api.helper.isNotEmpty(),
+            Controls(player, view, source, speed, waiting, preferences, autoplay,
+                api.helper.isNotEmpty() && api.helperEnabled,
                 videoDecoder, audioDecoder, {
                 autoplay = it
                 preferences.autoplay = it
@@ -391,27 +489,42 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, attempt: Int = 0,
                 resumeAfter = player.playWhenReady
                 player.pause()
                 picker = true
-            }), close)
+            }), if (episodes == null) null else ({ jumpNext = true }), close)
+        } else if (altLoading) {
+            BackHandler { close() }
+            Column(Modifier.align(Alignment.Center).background(Night, TileShape).padding(18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    CircularProgressIndicator(Modifier.size(22.dp), color = Mint, strokeWidth = 2.dp)
+                    Text("播放失败，正在查找可用片源…", color = Color.White)
+                }
+                Text("当前片源：${source.label}", color = Dim, fontSize = 13.sp)
+            }
         } else {
             BackHandler { close() }
             val focus = remember { FocusRequester() }
             Column(Modifier.align(Alignment.Center).background(Night, TileShape).padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(failure, color = Color.White)
-                if (altLoading) Text("正在查找兼容版本…", color = Dim, fontSize = 14.sp)
+                Text("当前片源：${source.label}", color = Dim, fontSize = 14.sp)
+                if (failureDetail.isNotEmpty()) Text(failureDetail, color = Dim, fontSize = 14.sp)
+                if (api.helper.isNotEmpty() && !api.helperEnabled)
+                    Text("Helper 连接失败，当前已切换为直连；可在设置中重新测试 Helper", color = Dim, fontSize = 14.sp)
                 alternative?.let { alt ->
                     TvButton("切换到 ${alt.label}", Modifier.focusRequester(focus), active = true) {
-                        change(alt, player.currentPosition, 0)
+                        change(alt, player.currentPosition, 0, 1)
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     TvButton("重试", if (alternative == null) Modifier.focusRequester(focus) else Modifier) {
                         failure = ""
                         failureCode = 0
+                        failureDetail = ""
                         retryCount = 0
                         retryTrigger = 0
-                        retryNote = "正在重新连接…"
-                        player.prepare()
+                        retryNote = ""
+                        retryDetail = ""
+                        change(source, player.currentPosition, 0, fallback)
                     }
                     TvButton("返回详情", click = close)
                 }
@@ -425,11 +538,13 @@ fun MoviePlayer(api: Emby, source: Source, start: Long, attempt: Int = 0,
         }
         if (retryNote.isNotEmpty() && failure.isEmpty()) {
             BackHandler { close() }
-            Box(Modifier.align(Alignment.Center).background(Night, TileShape).padding(18.dp)) {
+            Column(Modifier.align(Alignment.Center).background(Night, TileShape).padding(18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     CircularProgressIndicator(Modifier.size(22.dp), color = Mint, strokeWidth = 2.dp)
                     Text(retryNote, color = Color.White)
                 }
+                if (retryDetail.isNotEmpty()) Text(retryDetail, color = Dim, fontSize = 13.sp)
             }
         }
         if (picker && episodes != null) EpisodePicker(episodes, ::choose, ::resume)
@@ -483,7 +598,9 @@ private fun ExoPlayer.nextTrack(type: Int, source: Source, preferences: WatchPre
 private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed: String, waiting: Boolean,
                      preferences: WatchPreferences, autoplay: Boolean, viaHelper: Boolean,
                      videoDecoder: String, audioDecoder: String, setAutoplay: (Boolean) -> Unit,
-                     pickEpisode: (() -> Unit)?, close: () -> Unit) {
+                     pickEpisode: (() -> Unit)?, nextEpisode: (() -> Unit)?, close: () -> Unit) {
+    val context = LocalContext.current
+    val store = remember { SessionStore(context.applicationContext) }
     val focus = remember { FocusRequester() }
     var visible by remember { mutableStateOf(true) }
     var selected by remember { mutableIntStateOf(1) }
@@ -494,7 +611,10 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
     var playing by remember { mutableStateOf(true) }
     var lastKey by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     var settings by remember { mutableStateOf(false) }
-    var subtitleSize by remember { mutableIntStateOf(100) }
+    var seekStep by remember { mutableIntStateOf(store.seekStep) }
+    var subtitleSize by remember { mutableIntStateOf(store.subtitleSize) }
+    var subtitleStyle by remember { mutableIntStateOf(store.subtitleStyle) }
+    var subtitlePosition by remember { mutableIntStateOf(store.subtitlePosition) }
     var diag by remember { mutableStateOf("") }
     LaunchedEffect(settings) {
         if (!settings) return@LaunchedEffect
@@ -523,8 +643,19 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
             delay(1000)
         }
     }
-    LaunchedEffect(view, visible) {
-        view?.subtitleView?.setBottomPaddingFraction(if (visible) .27f else .08f)
+    LaunchedEffect(view, visible, subtitleSize, subtitleStyle, subtitlePosition) {
+        val v = view?.subtitleView ?: return@LaunchedEffect
+        v.setFractionalTextSize(.0533f * subtitleSize / 100)
+        v.setStyle(when (subtitleStyle) {
+            1 -> CaptionStyleCompat(AndroidColor.YELLOW, AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT,
+                CaptionStyleCompat.EDGE_TYPE_OUTLINE, AndroidColor.BLACK, null)
+            2 -> CaptionStyleCompat(AndroidColor.WHITE, AndroidColor.argb(190, 0, 0, 0), AndroidColor.TRANSPARENT,
+                CaptionStyleCompat.EDGE_TYPE_NONE, AndroidColor.BLACK, null)
+            else -> CaptionStyleCompat(AndroidColor.WHITE, AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT,
+                CaptionStyleCompat.EDGE_TYPE_OUTLINE, AndroidColor.BLACK, null)
+        })
+        val base = when (subtitlePosition) { 1 -> .14f; 2 -> .20f; else -> .06f }
+        v.setBottomPaddingFraction((base + if (visible) .19f else 0f).coerceAtMost(.5f))
     }
     LaunchedEffect(Unit) {
         focus.requestFocus()
@@ -547,8 +678,11 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
     fun activate(index: Int) {
         show()
         when (index) {
-            0, 2 -> player.seekTo((player.currentPosition + (index - 1) * 10000L)
-                .coerceIn(0, duration.coerceAtLeast(0)))
+            0, 2 -> {
+                val delta = (index - 1) * seekStep * 1000L
+                player.seekTo((player.currentPosition + delta).coerceIn(0, duration.coerceAtLeast(0)))
+                tip = "${if (index == 0) "快退" else "快进"} ${seekStep} 秒"
+            }
             1 -> player.playWhenReady = !player.playWhenReady
             3 -> tip = "音轨  ·  " + player.nextTrack(C.TRACK_TYPE_AUDIO, source, preferences)
             4 -> tip = "字幕  ·  " + player.nextTrack(C.TRACK_TYPE_TEXT, source, preferences)
@@ -567,6 +701,7 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
             }
             7 -> settings = true
             8 -> pickEpisode?.invoke()
+            9 -> nextEpisode?.invoke()
         }
     }
     BackHandler { if (visible) visible = false else close() }
@@ -581,7 +716,7 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
             Key.DirectionLeft, Key.DirectionRight -> {
                 val step = if (event.key == Key.DirectionLeft) -1 else 1
                 if (!visible || selected == -1) { selected = -1; activate(1 + step) }
-                else { selected = (selected + step).coerceIn(0, if (pickEpisode == null) 7 else 8); show() }
+                else { selected = (selected + step).coerceIn(0, if (pickEpisode == null) 7 else if (nextEpisode == null) 8 else 9); show() }
             }
             Key.DirectionUp -> { selected = -1; show() }
             Key.DirectionDown -> { selected = 1; show() }
@@ -627,8 +762,9 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(if (pickEpisode == null) 16.dp else 10.dp)) {
-                val labels = listOf("快退", if (playing) "暂停" else "播放", "快进", "音轨", "字幕", "倍速", "画面", "设置")
-                (if (pickEpisode == null) labels else labels + "选集")
+                val labels = listOf("快退", if (playing) "暂停" else "播放", "快进", "音轨", "字幕", "倍速", "画面", "设置") +
+                    (if (pickEpisode == null) emptyList() else listOf("选集") + (if (nextEpisode == null) emptyList() else listOf("下一集")))
+                labels
                     .forEachIndexed { index, name ->
                         if (index == 3) Spacer(Modifier.weight(1f))
                         val active = index == selected
@@ -644,7 +780,7 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
                                     index == 8 -> Icon(Icons.AutoMirrored.Filled.List, name, Modifier.size(28.dp), ink)
                                     else -> ControlIcon(index, ink, if (index < 3) 34.dp else 26.dp)
                                 }
-                                if (index == 0 || index == 2) Text("10", color = ink, fontSize = 12.sp)
+                                if (index == 0 || index == 2) Text("$seekStep", color = ink, fontSize = 12.sp)
                             }
                             if (index >= 3) Text(name, color = if (active) Mint else Color.White, fontSize = 15.sp)
                         }
@@ -663,7 +799,19 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
                             compact = true) { setAutoplay(!autoplay) }
                         TvButton("字幕大小   $subtitleSize%", compact = true) {
                             subtitleSize = when (subtitleSize) { 100 -> 125; 125 -> 150; 150 -> 75; else -> 100 }
-                            view?.subtitleView?.setFractionalTextSize(.0533f * subtitleSize / 100)
+                            store.subtitleSize = subtitleSize
+                        }
+                        TvButton("字幕样式   ${listOf("白字黑边", "黄字黑边", "白字黑底")[subtitleStyle]}", compact = true) {
+                            subtitleStyle = (subtitleStyle + 1) % 3
+                            store.subtitleStyle = subtitleStyle
+                        }
+                        TvButton("字幕位置   ${listOf("低", "中", "高")[subtitlePosition]}", compact = true) {
+                            subtitlePosition = (subtitlePosition + 1) % 3
+                            store.subtitlePosition = subtitlePosition
+                        }
+                        TvButton("快进步长   $seekStep 秒", compact = true) {
+                            seekStep = if (seekStep == 10) 30 else 10
+                            store.seekStep = seekStep
                         }
                         if (diag.isNotEmpty()) Text(diag, color = Dim, fontSize = 13.sp, lineHeight = 19.sp)
                     }
@@ -711,4 +859,10 @@ private fun ControlIcon(index: Int, ink: Color, side: Dp) {
             }
         }
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

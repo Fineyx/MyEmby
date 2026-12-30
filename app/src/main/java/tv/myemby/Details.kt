@@ -85,7 +85,9 @@ fun Details(api: Emby, loader: ImageLoader, entry: Entry, back: () -> Unit,
     var subtitle by remember(source) { mutableStateOf(restored?.subtitle) }
     if (source != null && choosing.isNotEmpty()) {
         val choices = when (choosing) {
-            "版本" -> sources.map { it.label }
+            "版本" -> sources.map { s ->
+                s.label + if (api.videoSupported(s) && api.audioSupported(s)) "" else " · 设备可能不支持"
+            }
             "音轨" -> listOf("自动") + source.audioTracks.map { it.trackTitle() }
             else -> listOf("自动 · 外语优先中文", "关闭") + source.subtitles.map { it.trackTitle() }
         }

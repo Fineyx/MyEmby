@@ -53,5 +53,49 @@ class SessionStore(context: Context) {
         get() = prefs.getString("helper", "") ?: ""
         set(value) = prefs.edit().putString("helper", value).apply()
 
+    var helperEnabled: Boolean
+        get() = prefs.getBoolean("helper_enabled", true)
+        set(value) = prefs.edit().putBoolean("helper_enabled", value).apply()
+
+    var matchRate: Boolean
+        get() = prefs.getBoolean("match_rate", true)
+        set(value) = prefs.edit().putBoolean("match_rate", value).apply()
+
+    var seekStep: Int
+        get() = prefs.getInt("seek_step", 10)
+        set(value) = prefs.edit().putInt("seek_step", value).apply()
+
+    var subtitleSize: Int
+        get() = prefs.getInt("subtitle_size", 100)
+        set(value) = prefs.edit().putInt("subtitle_size", value).apply()
+
+    var subtitleStyle: Int
+        get() = prefs.getInt("subtitle_style", 0)
+        set(value) = prefs.edit().putInt("subtitle_style", value).apply()
+
+    var subtitlePosition: Int
+        get() = prefs.getInt("subtitle_position", 0)
+        set(value) = prefs.edit().putInt("subtitle_position", value).apply()
+
+    fun searchHistory(): List<String> = prefs.getString("search_history", "").orEmpty()
+        .split('\n').filter { it.isNotBlank() }
+
+    fun addSearch(term: String) {
+        val value = term.trim()
+        if (value.isEmpty()) return
+        val next = addRecent(searchHistory(), value)
+        prefs.edit().putString("search_history", next.joinToString("\n")).apply()
+    }
+
+    fun clearSearchHistory() = prefs.edit().remove("search_history").apply()
+
+    var lastServer: String
+        get() = prefs.getString("last_server", "") ?: ""
+        set(value) = prefs.edit().putString("last_server", value).apply()
+
+    var lastUser: String
+        get() = prefs.getString("last_user", "") ?: ""
+        set(value) = prefs.edit().putString("last_user", value).apply()
+
     fun clear() = prefs.edit().remove("login").apply()
 }

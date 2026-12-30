@@ -38,6 +38,12 @@ class RulesTest {
             api.stream(source))
         assertEquals("http://192.168.1.20:8099/proxy?url=" + "https%3A%2F%2Fexample.org%2Femby%2FVideos%2Fmovie%2Fsource%2FSubtitles%2F2%2FStream.srt",
             api.subtitle(source, 2, "srt"))
+        api.helperEnabled = false
+        assertEquals(direct, api.stream(source))
+        assertEquals("https://example.org/emby/Videos/movie/source/Subtitles/2/Stream.srt", api.subtitle(source, 2, "srt"))
+        api.helperEnabled = true
+        assertEquals("http://192.168.1.20:8099/stream?url=" + "https%3A%2F%2Fexample.org%2Femby%2FVideos%2Fmovie%2Fstream.mkv%3FStatic%3Dtrue%26MediaSourceId%3Dsource%26PlaySessionId%3Dplay",
+            api.stream(source))
         api.helper = ""
         assertEquals(direct, api.stream(source))
         assertEquals("http://192.168.1.20:8099", helperRoot(" http://192.168.1.20:8099/ "))
@@ -72,6 +78,41 @@ class RulesTest {
         assertEquals("↓ 0 KB/s", speedLabel(0, 0))
     }
 
+    @Test fun autoSwitchToCompatibleSource() {
+        val item = Entry(JSONObject("""{"Id":"movie"}"""))
+        fun source(id: String, codec: String, width: Int, height: Int, bitrate: Long) = Source(JSONObject(
+            """{"Id":"$id","Container":"mkv","BitRate":$bitrate,"MediaStreams":[{"Type":"Video","Codec":"$codec","Width":$width,"Height":$height,"BitRate":$bitrate}]}"""), item, "play")
+        val uhd = source("a", "hevc", 3840, 2160, 60_000_000)
+        val fhd = source("b", "h264", 1920, 1080, 8_000_000)
+        val fhdHevc = source("c", "hevc", 1920, 1080, 10_000_000)
+        val hd = source("d", "h264", 1280, 720, 4_000_000)
+        assertTrue(shouldAutoSwitch(uhd, fhd))
+        assertTrue(shouldAutoSwitch(fhdHevc, fhd))
+        assertTrue(shouldAutoSwitch(fhd, hd))
+        assertFalse(shouldAutoSwitch(fhd, fhdHevc))
+        assertFalse(shouldAutoSwitch(fhd, source("b", "h264", 1920, 1080, 8_000_000)))
+    }
+
+    @Test fun deviceAwareSourceOrder() {
+        val item = Entry(JSONObject("""{"Id":"movie"}"""))
+        fun source(id: String, codec: String, width: Int, height: Int, audio: String) = Source(JSONObject(
+            """{"Id":"$id","Container":"mkv","MediaStreams":[{"Type":"Video","Codec":"$codec","Width":$width,"Height":$height},{"Type":"Audio","Codec":"$audio","Channels":2}]}"""), item, "play")
+        val uhdHevc = source("a", "hevc", 3840, 2160, "truehd")
+        val uhdHevcAac = source("b", "hevc", 3840, 2160, "aac")
+        val fhdH264 = source("c", "h264", 1920, 1080, "aac")
+        val videoOk = { s: Source -> s.video?.optString("Codec") != "av1" }
+        val audioOk = { s: Source -> s.audioTracks.none { it.optString("Codec") == "truehd" } }
+        val hardware = { s: Source -> s.id != "d" }
+        val ordered = orderSources(listOf(uhdHevc, uhdHevcAac, fhdH264), videoOk, audioOk, hardware)
+        assertEquals(listOf("b", "c", "a"), ordered.map { it.id })
+        val no4k = orderSources(listOf(uhdHevcAac, fhdH264), videoOk, audioOk) { it.id != "b" }
+        assertEquals(listOf("c", "b"), no4k.map { it.id })
+        val pref = applySourcePreference(no4k, sourceKey(fhdH264), { it.id != "b" })
+        assertEquals(listOf("c", "b"), pref.map { it.id })
+        val ignored = applySourcePreference(no4k, sourceKey(fhdH264), { it.id == "b" })
+        assertEquals(listOf("c", "b"), ignored.map { it.id })
+    }
+
     @Test fun bufferPlanScalesWithBitrate() {
         assertEquals(15_000 to 30_000, bufferPlan(25_000_000L))
         assertEquals(22_500 to 45_000, bufferPlan(10_000_000L))
@@ -89,6 +130,15 @@ class RulesTest {
         val fhdHigh = source("fhd-high", 1920, 1080, 12_000_000L)
         assertEquals(listOf("uhd", "fhd-high", "fhd", "sd"),
             clearestFirst(listOf(sd, fhd, uhd, fhdHigh)).map { it.id })
+    }
+
+    @Test fun searchHistoryKeepsRecentUnique() {
+        assertEquals(listOf("冬季"), addRecent(emptyList(), " 冬季 "))
+        assertEquals(listOf("digger", "冬季"), addRecent(listOf("冬季", "DIGGER"), "digger"))
+        assertEquals(listOf("c", "a", "b"), addRecent(listOf("a", "b", "c"), "c"))
+        assertEquals(listOf("x"), addRecent(listOf("x"), "   "))
+        val full = (1..12).map { "t$it" }
+        assertEquals(listOf("t12") + (1..9).map { "t$it" }, addRecent(full, "t12"))
     }
 
     @Test fun recommendsCompatibleSource() {

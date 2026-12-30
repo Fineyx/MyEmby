@@ -28,6 +28,12 @@ fun speedLabel(bytes: Long, ms: Long): String {
         else String.format(Locale.US, "↓ %.0f KB/s", kb)
 }
 
+fun addRecent(list: List<String>, term: String, max: Int = 10): List<String> {
+    val value = term.trim()
+    if (value.isEmpty()) return list
+    return (listOf(value) + list.filterNot { it.equals(value, ignoreCase = true) }).take(max)
+}
+
 fun bufferPlan(bitrate: Long): Pair<Int, Int> {
     val max = when {
         bitrate >= 20_000_000L -> 30_000
@@ -37,11 +43,48 @@ fun bufferPlan(bitrate: Long): Pair<Int, Int> {
     return (max / 2) to max
 }
 
-fun clearestFirst(sources: List<Source>): List<Source> = sources.sortedWith(
-    compareByDescending<Source> { (it.video?.optInt("Width") ?: 0).toLong() * (it.video?.optInt("Height") ?: 0) }
-        .thenByDescending { it.video?.optLong("BitRate") ?: it.raw.optLong("BitRate") }
-        .thenByDescending { it.height }
-)
+private val clearestOrder = compareByDescending<Source> {
+    (it.video?.optInt("Width") ?: 0).toLong() * (it.video?.optInt("Height") ?: 0)
+}.thenByDescending { it.video?.optLong("BitRate") ?: it.raw.optLong("BitRate") }
+    .thenByDescending { it.height }
+
+fun clearestFirst(sources: List<Source>): List<Source> = sources.sortedWith(clearestOrder)
+
+fun orderSources(sources: List<Source>, videoSupported: (Source) -> Boolean,
+                 audioSupported: (Source) -> Boolean, hardwareVideo: (Source) -> Boolean): List<Source> {
+    val playable = sources.filter { videoSupported(it) && audioSupported(it) }
+    val rest = sources.filterNot { it in playable }
+    return playable.sortedWith(compareByDescending<Source> { hardwareVideo(it) }.then(clearestOrder)) +
+        rest.sortedWith(clearestOrder)
+}
+
+fun sourceKey(s: Source): String = s.quality + "|" + s.video?.optString("Codec").orEmpty().lowercase()
+
+fun applySourcePreference(sources: List<Source>, pref: String?, playable: (Source) -> Boolean): List<Source> {
+    if (pref.isNullOrEmpty()) return sources
+    val match = sources.firstOrNull { sourceKey(it) == pref && playable(it) } ?: return sources
+    return listOf(match) + sources.filterNot { it.id == match.id }
+}
+
+fun shouldAutoSwitch(current: Source, alt: Source): Boolean {
+    if (alt.id == current.id) return false
+    val currentRank = fallbackRank(current)
+    val altRank = fallbackRank(alt)
+    if (altRank > currentRank) return true
+    if (altRank < currentRank) return false
+    val currentRate = current.video?.optLong("BitRate") ?: current.raw.optLong("BitRate")
+    val altRate = alt.video?.optLong("BitRate") ?: alt.raw.optLong("BitRate")
+    return currentRate > 0 && altRate > 0 && currentRate > altRate * 13 / 10
+}
+
+private fun fallbackRank(s: Source): Int {
+    val codec = s.video?.optString("Codec").orEmpty().lowercase()
+    var value = 0
+    if (codec in setOf("h264", "avc", "avc1")) value += 4
+    if (s.height in 720..1080) value += 2
+    if (s.height in 1..1080) value += 1
+    return value
+}
 
 fun recommendSource(sources: List<Source>, current: Source): Source? {
     fun score(s: Source): Int {
