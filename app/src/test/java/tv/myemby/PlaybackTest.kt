@@ -50,9 +50,9 @@ class PlaybackTest {
         val low = source("low", fileRate = 30_000_000, videoRate = 5_000_000)
         val uhd = source("uhd", 3840, "hevc", 4_000_000)
         assertEquals(listOf(uhd, high, medium, low), clearestFirst(listOf(low, high, uhd, medium)))
-        assertEquals(15_000 to 30_000, bufferPlan(high.bitrate))
-        assertEquals(22_500 to 45_000, bufferPlan(medium.bitrate))
-        assertEquals(30_000 to 60_000, bufferPlan(low.bitrate))
+        assertEquals(12_000 to 24_000, bufferPlan(high.bitrate))
+        assertEquals(15_000 to 30_000, bufferPlan(medium.bitrate))
+        assertEquals(20_000 to 40_000, bufferPlan(low.bitrate))
         assertTrue(high.label.contains("25.0 Mbps"))
         assertFalse(source("unknown").label.contains("Mbps"))
     }

@@ -1,9 +1,0 @@
-{
-  "port": 8099,
-  "bind": "0.0.0.0",
-  "server": "https://media.example.com/emby",
-  "cache_dir": "cache",
-  "cache_limit_gb": 20,
-  "connect_timeout": 15,
-  "read_timeout": 20
-}

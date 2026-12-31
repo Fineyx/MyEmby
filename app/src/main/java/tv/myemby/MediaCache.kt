@@ -8,7 +8,7 @@ import androidx.media3.datasource.cache.SimpleCache
 import java.io.File
 
 internal object MediaCache {
-    const val LIMIT_BYTES = 512L * 1024 * 1024
+    const val LIMIT_BYTES = 256L * 1024 * 1024
     @Volatile private var cache: SimpleCache? = null
 
     fun directory(context: Context) = File(context.applicationContext.cacheDir, "media")

@@ -5,6 +5,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -31,17 +32,25 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.*
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Text
 import coil.ImageLoader
 import coil.disk.DiskCache
+import coil.memory.MemoryCache
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.*
 
+@OptIn(coil.annotation.ExperimentalCoilApi::class)
 val Night = Color(0xFF07111F)
 val Mint = Color(0xFF82F5CA)
 val Slate = Color(0xFF1C2B3B)
@@ -49,6 +58,7 @@ val Slate = Color(0xFF1C2B3B)
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashLog.install(applicationContext)
         WindowCompat.getInsetsController(window, window.decorView).apply {
             hide(WindowInsetsCompat.Type.systemBars())
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -68,7 +78,6 @@ class MainActivity : ComponentActivity() {
                     if (current != null) {
                         val api = remember(current) {
                             Emby(current, store.device, WatchPreferences(applicationContext, current), DeviceDecoders(applicationContext))
-                                .also { it.helper = store.helper(current); it.helperEnabled = store.helperEnabled }
                         }
                         Browser(api, store) {
                             store.clear()
@@ -100,8 +109,13 @@ private fun Login(store: SessionStore, onLogin: (Session) -> Unit) {
     var password by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var pairing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val focus = remember { FocusRequester() }
+    val userFocus = remember { FocusRequester() }
+    val passFocus = remember { FocusRequester() }
+    val loginFocus = remember { FocusRequester() }
+    val scanFocus = remember { FocusRequester() }
     val manager = LocalFocusManager.current
     val field = Modifier.fillMaxWidth().onPreviewKeyEvent {
         when (it.key) {
@@ -113,7 +127,33 @@ private fun Login(store: SessionStore, onLogin: (Session) -> Unit) {
             else -> false
         }
     }
-    LaunchedEffect(Unit) { focus.requestFocus() }
+    fun submit(serverInput: String, userInput: String, passwordInput: String) {
+        if (busy) return
+        scope.launch {
+            busy = true
+            error = ""
+            try {
+                if (userInput.isBlank()) throw Problem("请输入用户名")
+                val root = serverRoot(serverInput)
+                store.lastServer = root
+                store.lastUser = userInput.trim()
+                val api = Emby(Session(root, "", ""), store.device)
+                val result = api.login(userInput.trim(), passwordInput)
+                withContext(Dispatchers.IO) { store.save(result) }
+                password = ""
+                pairing = false
+                onLogin(result)
+            } catch (e: Exception) { error = e.hint() }
+            finally { busy = false }
+        }
+    }
+    LaunchedEffect(Unit) { runCatching { scanFocus.requestFocus() } }
+    if (pairing) PhoneLoginDialog(store.lastServer, store.lastUser, busy, error, onSubmit = { credentials ->
+        server = credentials.server
+        user = credentials.user
+        password = credentials.password
+        submit(credentials.server, credentials.user, credentials.password)
+    }, dismiss = { pairing = false })
     Row(Modifier.fillMaxSize().background(Brush.horizontalGradient(listOf(Color(0xFF103342), Night)))
         .padding(horizontal = 44.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
@@ -125,36 +165,92 @@ private fun Login(store: SessionStore, onLogin: (Session) -> Unit) {
             val nextField = KeyboardActions(
                 onNext = { manager.moveFocus(FocusDirection.Down) },
                 onDone = { manager.moveFocus(FocusDirection.Down) })
-            OutlinedTextField(server, { server = it }, field.focusRequester(focus), singleLine = true,
+            OutlinedTextField(server, { server = it }, field.focusRequester(focus)
+                .focusProperties { down = userFocus }, singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                 keyboardActions = nextField,
                 label = { Text("服务器地址", color = Color.White) },
                 placeholder = { Text("https://media.example.com", color = Dim) })
-            OutlinedTextField(user, { user = it }, field,
-                singleLine = true, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+            OutlinedTextField(user, { user = it }, field.focusRequester(userFocus)
+                .focusProperties { down = passFocus; up = focus }, singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                 keyboardActions = nextField, label = { Text("用户名", color = Color.White) })
-            OutlinedTextField(password, { password = it }, field, singleLine = true,
+            OutlinedTextField(password, { password = it }, field.focusRequester(passFocus)
+                .focusProperties { down = loginFocus; up = userFocus }, singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
                 keyboardActions = nextField,
                 visualTransformation = PasswordVisualTransformation(),
                 label = { Text("密码", color = Color.White) })
             if (error.isNotEmpty()) Text(error, color = Color(0xFFFFB4AA))
-            Action(if (busy) "连接中…" else "登录", active = true) {
-                if (!busy) scope.launch {
-                    busy = true
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Action(if (busy) "连接中…" else "登录", Modifier.focusRequester(loginFocus)
+                    .focusProperties { up = passFocus; right = scanFocus }, active = true) {
+                    submit(server, user, password)
+                }
+                Action("手机扫码填写", Modifier.focusRequester(scanFocus)
+                    .focusProperties { up = passFocus; left = loginFocus }) {
                     error = ""
-                    try {
-                        if (user.isBlank()) throw Problem("请输入用户名")
-                        val root = serverRoot(server)
-                        store.lastServer = root
-                        store.lastUser = user.trim()
-                        val api = Emby(Session(root, "", ""), store.device)
-                        val result = api.login(user.trim(), password)
-                        withContext(Dispatchers.IO) { store.save(result) }
-                        password = ""
-                        onLogin(result)
-                    } catch (e: Exception) { error = e.hint() }
-                    finally { busy = false }
+                    pairing = true
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhoneLoginDialog(defaultServer: String, defaultUser: String, busy: Boolean, error: String,
+                             onSubmit: (PhoneLogin) -> Unit, dismiss: () -> Unit) {
+    val token = remember { newPairingToken() }
+    val ip = remember { lanIpv4() }
+    val server = remember {
+        if (ip == null) null else runCatching {
+            PhoneLoginServer(token, defaultServer, defaultUser, onSubmit)
+        }.getOrNull()
+    }
+    DisposableEffect(server) { onDispose { server?.close() } }
+    val url = if (ip != null && server != null) "http://$ip:${server.port}/$token" else null
+    val close = remember { FocusRequester() }
+    LaunchedEffect(Unit) { withFrameNanos { }; runCatching { close.requestFocus() } }
+    AlertDialog(onDismissRequest = dismiss,
+        title = { Text("手机扫码填写", color = Color.White) },
+        text = {
+            Column(Modifier.width(420.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (url == null) {
+                    Text("未找到局域网地址，请确认电视已连接网络后重试。", color = Color(0xFFFFB4AA))
+                } else {
+                    QrCode(url, Modifier.size(250.dp))
+                    Text("用手机扫码，在同一局域网打开页面填写服务器、账号和密码", color = Dim,
+                        fontSize = 13.sp, textAlign = TextAlign.Center)
+                    Text(url, color = Dim, fontSize = 12.sp)
+                    if (busy) Text("正在登录…", color = Mint, fontSize = 14.sp)
+                    else if (error.isNotEmpty()) Text("登录失败：$error", color = Color(0xFFFFB4AA), fontSize = 14.sp)
+                }
+            }
+        },
+        confirmButton = { TvButton("关闭", Modifier.focusRequester(close)) { dismiss() } })
+}
+
+@Composable
+private fun QrCode(text: String, modifier: Modifier = Modifier) {
+    val matrix = remember(text) {
+        runCatching {
+            QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, 1, 1,
+                mapOf(EncodeHintType.MARGIN to 0, EncodeHintType.CHARACTER_SET to "UTF-8"))
+        }.getOrNull()
+    }
+    Box(modifier.background(Color.White, RoundedCornerShape(12.dp)).padding(12.dp),
+        contentAlignment = Alignment.Center) {
+        if (matrix == null) {
+            Text("二维码生成失败", color = Color.Black, fontSize = 14.sp)
+        } else {
+            Canvas(Modifier.fillMaxSize()) {
+                val cell = size.minDimension / matrix.width
+                val left = (size.width - cell * matrix.width) / 2f
+                val top = (size.height - cell * matrix.height) / 2f
+                for (y in 0 until matrix.height) for (x in 0 until matrix.width) {
+                    if (matrix.get(x, y)) drawRect(Color.Black,
+                        Offset(left + x * cell, top + y * cell), Size(cell + 0.5f, cell + 0.5f))
                 }
             }
         }
@@ -182,8 +278,10 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
     val context = LocalContext.current
     val loader = remember {
         val disk = DiskCache.Builder().directory(context.cacheDir.resolve("images"))
-            .maxSizeBytes(100L * 1024 * 1024).build()
-        ImageLoader.Builder(context).okHttpClient(api.http).diskCache(disk).build()
+            .maxSizeBytes(40L * 1024 * 1024).build()
+        ImageLoader.Builder(context).okHttpClient(api.http).diskCache(disk)
+            .memoryCache { MemoryCache.Builder(context).maxSizePercent(0.08).build() }
+            .build()
     }
     DisposableEffect(loader) { onDispose { loader.shutdown() } }
     val stack = remember { mutableStateListOf(Page("首页")) }
@@ -192,9 +290,6 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
     var playToken by remember { mutableIntStateOf(0) }
     var settings by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf(false) }
-    var helperInput by remember { mutableStateOf("") }
-    var helperMsg by remember { mutableStateOf("") }
-    var helperBusy by remember { mutableStateOf(false) }
     var updateVersion by remember { mutableStateOf("") }
     var matchRate by remember { mutableStateOf(store.matchRate) }
     var seekStep by remember { mutableStateOf(store.seekStep) }
@@ -214,9 +309,6 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
     LaunchedEffect(settings) {
         if (settings) {
             confirm = false
-            helperInput = api.helper
-            helperMsg = ""
-            helperBusy = false
             updateVersion = ""
             matchRate = store.matchRate
             seekStep = store.seekStep
@@ -254,99 +346,8 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
                 val settingsScope = rememberCoroutineScope()
                 Text("MyEmby TV   v${BuildConfig.VERSION_NAME}\n${api.session.server.removeSuffix("/emby")}\n原画直放  ·  外语自动选择中文字幕", color = Dim)
                 if (updateVersion.isNotEmpty()) Text("发现新版本 v$updateVersion，请到 GitHub Releases 下载更新", color = Mint, fontSize = 14.sp)
-                Spacer(Modifier.height(2.dp))
-                Text("电脑 Helper（局域网缓存加速）", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
-                Text("电脑运行 helper/start-helper.bat，可点「自动发现」或手动填入地址。Helper 只缓存和转发原画。",
-                    color = Dim, fontSize = 14.sp)
-                val manager = LocalFocusManager.current
-                OutlinedTextField(helperInput, { helperInput = it }, Modifier.fillMaxWidth().onPreviewKeyEvent {
-                    when (it.key) {
-                        Key.DirectionDown, Key.DirectionUp -> {
-                            if (it.type == KeyEventType.KeyDown)
-                                manager.moveFocus(if (it.key == Key.DirectionDown) FocusDirection.Down else FocusDirection.Up)
-                            true
-                        }
-                        else -> false
-                    }
-                }, singleLine = true, label = { Text("Helper 地址", color = Color.White) },
-                    placeholder = { Text("http://192.168.1.20:8099", color = Dim) },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { manager.moveFocus(FocusDirection.Down) }))
-                val good = helperMsg == "已关闭 Helper" || helperMsg.startsWith("Helper 连接成功")
-                Text(when {
-                    helperBusy -> "测试中…"
-                    helperMsg.isNotEmpty() -> helperMsg
-                    api.helper.isNotEmpty() && api.helperEnabled -> "已启用：${api.helper}"
-                    api.helper.isNotEmpty() -> "Helper 连接失败，当前直连：${api.helper}"
-                    else -> "未启用，播放直连 Emby"
-                }, color = if (helperMsg.isEmpty() || good) Dim else Color(0xFFFFB4AA), fontSize = 14.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TvButton(if (helperBusy) "测试中…" else "保存并测试", Modifier.focusRequester(saveFocus),
-                        active = true, compact = true) {
-                        if (!helperBusy) settingsScope.launch {
-                            helperBusy = true
-                            helperMsg = ""
-                            try {
-                                val value = helperInput.trim()
-                                if (value.isEmpty()) {
-                                    api.helper = ""
-                                    api.helperEnabled = true
-                                    store.setHelper(api.session, "")
-                                    store.helperEnabled = true
-                                    helperInput = ""
-                                    helperMsg = "已关闭 Helper"
-                                } else {
-                                    val normalized = helperRoot(value)
-                                    helperMsg = api.testHelper(normalized)
-                                    api.helper = normalized
-                                    api.helperEnabled = true
-                                    store.setHelper(api.session, normalized)
-                                    store.helperEnabled = true
-                                    helperInput = normalized
-                                }
-                            } catch (e: CancellationException) { throw e }
-                            catch (e: Exception) {
-                                helperMsg = "保存失败：${e.hint()}"
-                            } finally { helperBusy = false }
-                        }
-                    }
-                    TvButton("关闭 Helper", compact = true) {
-                        if (!helperBusy) {
-                            api.helper = ""
-                            api.helperEnabled = true
-                            store.setHelper(api.session, "")
-                            store.helperEnabled = true
-                            helperInput = ""
-                            helperMsg = "已关闭 Helper"
-                        }
-                    }
-                    TvButton("自动发现", compact = true) {
-                        if (!helperBusy) settingsScope.launch {
-                            helperBusy = true
-                            helperMsg = "正在搜索局域网 Helper…"
-                            try {
-                                val found = HelperDiscovery.find()
-                                if (found == null) {
-                                    helperMsg = "未发现 Helper，请确认电脑已启动 0.1.2 或更新版本"
-                                } else {
-                                    val normalized = helperRoot(found)
-                                    helperMsg = api.testHelper(normalized)
-                                    if (helperMsg.startsWith("Helper 连接成功")) {
-                                        api.helper = normalized
-                                        api.helperEnabled = true
-                                        helperInput = normalized
-                                        store.setHelper(api.session, normalized)
-                                        store.helperEnabled = true
-                                    }
-                                }
-                            } catch (e: CancellationException) { throw e }
-                            catch (e: Exception) { helperMsg = "自动发现失败：${e.hint()}" }
-                            finally { helperBusy = false }
-                        }
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TvButton("匹配视频帧率：${if (matchRate) "开" else "关"}", compact = true) {
+                    TvButton("匹配视频帧率：${if (matchRate) "开" else "关"}", Modifier.focusRequester(saveFocus), compact = true) {
                         matchRate = !matchRate
                         store.matchRate = matchRate
                     }
@@ -355,7 +356,7 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
                         store.seekStep = seekStep
                     }
                 }
-                Text("开启后播放 24 帧等影片会自动切换到匹配的显示刷新率，画面异常时可关闭。",
+                Text("播放 24 帧等影片时切换到匹配的显示刷新率；低内存电视或投影仪建议关闭。",
                     color = Dim, fontSize = 13.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     TvButton("硬盘预缓冲：${if (mediaCache) "开" else "关"}", compact = true) {
@@ -367,7 +368,7 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
                         api.watch?.autoSubtitles = autoSubtitles
                     }
                 }
-                Text("硬盘预缓冲会把播放过的数据缓存到本地（最多 512 MB），回退和重试更快；关闭后不写入本地缓存。" +
+                Text("硬盘预缓冲会把播放过的数据缓存到本地（最多 256 MB），回退和重试更快；默认关闭，低内存设备建议保持关闭。" +
                     "自动中文字幕永久关闭后，所有影片默认不自动开启字幕，仍可手动选择字幕。",
                     color = Dim, fontSize = 13.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -391,6 +392,14 @@ private fun Browser(api: Emby, store: SessionStore, logout: () -> Unit) {
                     }
                 }
                 if (notice.isNotEmpty()) Text(notice, color = Mint, fontSize = 13.sp)
+                val crash = remember { CrashLog.read(context.applicationContext) }
+                if (crash.isNotEmpty()) {
+                    Text("上次闪退记录：\n${crash.take(900)}", color = Dim, fontSize = 12.sp)
+                    TvButton("清除闪退记录", compact = true) {
+                        CrashLog.clear(context.applicationContext)
+                        notice = "已清除闪退记录"
+                    }
+                }
             }
             }
         },

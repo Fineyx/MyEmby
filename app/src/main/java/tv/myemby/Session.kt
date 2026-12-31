@@ -14,14 +14,15 @@ import javax.crypto.spec.GCMParameterSpec
 
 data class Session(val server: String, val user: String, val token: String)
 
-// The server can include a reverse-proxy path. A renewed token still belongs to the same account.
-internal val Session.helperKey get() = "helper:${server.length}:$server:$user"
-
 class SessionStore(context: Context) {
     private val prefs = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
+
     init {
-        // Older versions stored one unscoped endpoint. Never assign it to a guessed account.
-        if (prefs.contains("helper")) prefs.edit().remove("helper").apply()
+        if (!prefs.getBoolean("stable_defaults_v09", false)) {
+            prefs.edit().putBoolean("stable_defaults_v09", true)
+                .putBoolean("match_rate", false)
+                .putBoolean("media_cache", false).apply()
+        }
     }
 
     val device = prefs.getString("device", null) ?: UUID.randomUUID().toString().also {
@@ -57,18 +58,8 @@ class SessionStore(context: Context) {
         }.getOrNull()
     }
 
-    fun helper(session: Session) = prefs.getString(session.helperKey, null).orEmpty()
-
-    fun setHelper(session: Session, value: String) {
-        prefs.edit().putString(session.helperKey, value.takeIf { it.isNotBlank() }).apply()
-    }
-
-    var helperEnabled: Boolean
-        get() = prefs.getBoolean("helper_enabled", true)
-        set(value) = prefs.edit().putBoolean("helper_enabled", value).apply()
-
     var matchRate: Boolean
-        get() = prefs.getBoolean("match_rate", true)
+        get() = prefs.getBoolean("match_rate", false)
         set(value) = prefs.edit().putBoolean("match_rate", value).apply()
 
     var seekStep: Int
@@ -76,7 +67,7 @@ class SessionStore(context: Context) {
         set(value) = prefs.edit().putInt("seek_step", value).apply()
 
     var mediaCache: Boolean
-        get() = prefs.getBoolean("media_cache", true)
+        get() = prefs.getBoolean("media_cache", false)
         set(value) = prefs.edit().putBoolean("media_cache", value).apply()
 
     var subtitleSize: Int

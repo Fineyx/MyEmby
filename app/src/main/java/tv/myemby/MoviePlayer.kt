@@ -170,10 +170,6 @@ internal fun MoviePlayer(api: Emby, playback: Playback, change: (Playback) -> Un
         val renderers = DefaultRenderersFactory(context).setEnableDecoderFallback(true)
         ExoPlayer.Builder(context, renderers).setMediaSourceFactory(DefaultMediaSourceFactory(dataSource))
             .setLoadControl(loadControl).build().apply {
-            trackSelectionParameters = trackSelectionParameters.buildUpon()
-                .setAudioOffloadPreferences(TrackSelectionParameters.AudioOffloadPreferences.Builder()
-                    .setAudioOffloadMode(TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED)
-                    .build()).build()
             setAudioAttributes(AudioAttributes.DEFAULT, true)
             setHandleAudioBecomingNoisy(true)
             setPlaybackSpeed(preferences.speed(item))
@@ -372,17 +368,7 @@ internal fun MoviePlayer(api: Emby, playback: Playback, change: (Playback) -> Un
         if (retryTrigger == 0 || picker != null || switching != null) return@LaunchedEffect
         delay(1000L shl (retryCount - 1))
         try {
-            val helperActive = api.helper.isNotEmpty() && api.helperEnabled
-            val helperFallback = helperActive && retryCount == 1
-            if (helperFallback) {
-                api.helperEnabled = false
-                SessionStore(context.applicationContext).helperEnabled = false
-                retryNote = "Helper 连接失败，正在切换直连…"
-                retryDetail = ""
-                Toast.makeText(context, "Helper 连接失败，已切换为直连重试", Toast.LENGTH_SHORT).show()
-                delay(300)
-            }
-            if (helperFallback || retryStatus in setOf(401, 403, 404, 410) || retryCode == 2004) {
+            if (retryStatus in setOf(401, 403, 404, 410) || retryCode == 2004) {
                 val fresh = api.detail(item.id)
                 val sources = api.sources(fresh)
                 val next = sources.find { it.id == source.id } ?: sources.closestVersion(source)
@@ -399,7 +385,7 @@ internal fun MoviePlayer(api: Emby, playback: Playback, change: (Playback) -> Un
             retryNote = ""
             retryDetail = ""
             failureCode = 0
-            failureDetail = "错误码 0 · " + (if (api.helper.isNotEmpty() && api.helperEnabled) "经 Helper" else "直连")
+            failureDetail = "错误码 0 · 直连"
             failure = "读取视频失败，请检查网络或重新进入详情页"
         }
     }
@@ -521,9 +507,8 @@ internal fun MoviePlayer(api: Emby, playback: Playback, change: (Playback) -> Un
             override fun onPlayerError(error: PlaybackException) {
                 waiting = false
                 val status = httpStatus(error)
-                val route = if (api.helper.isNotEmpty() && api.helperEnabled) "经 Helper" else "直连"
                 val detail = listOfNotNull(status.takeIf { it > 0 }?.let { "HTTP $it" },
-                    "错误码 ${error.errorCode}", route).joinToString(" · ")
+                    "错误码 ${error.errorCode}", "直连").joinToString(" · ")
                 if (error.errorCode in 2000..2999 && retryCount < 3) {
                     retryCount++
                     retryTrigger++
@@ -610,7 +595,6 @@ internal fun MoviePlayer(api: Emby, playback: Playback, change: (Playback) -> Un
         }, modifier = Modifier.fillMaxSize())
         if (failure.isEmpty()) {
             Controls(player, view, source, speed, waiting, preferences, autoplay,
-                api.helper.isNotEmpty() && api.helperEnabled,
                 videoDecoder, audioDecoder, {
                 autoplay = it
                 preferences.autoplay = it
@@ -640,8 +624,6 @@ internal fun MoviePlayer(api: Emby, playback: Playback, change: (Playback) -> Un
                 Text(failure, color = Color.White)
                 Text("当前片源：${source.label}", color = Dim, fontSize = 14.sp)
                 if (failureDetail.isNotEmpty()) Text(failureDetail, color = Dim, fontSize = 14.sp)
-                if (api.helper.isNotEmpty() && !api.helperEnabled)
-                    Text("Helper 连接失败，当前已切换为直连；可在设置中重新测试 Helper", color = Dim, fontSize = 14.sp)
                 alternative?.let { alt ->
                     TvButton("切换到 ${alt.label}", Modifier.focusRequester(focus), active = true) {
                         change(Playback(alt, player.currentPosition, playWhenReady = player.playWhenReady, fallback = 1))
@@ -755,7 +737,7 @@ private fun ExoPlayer.nextTrack(type: Int, source: Source, preferences: WatchPre
 
 @Composable
 private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed: String, waiting: Boolean,
-                     preferences: WatchPreferences, autoplay: Boolean, viaHelper: Boolean,
+                     preferences: WatchPreferences, autoplay: Boolean,
                      videoDecoder: String, audioDecoder: String, setAutoplay: (Boolean) -> Unit,
                      pickVersion: () -> Unit, pickEpisode: (() -> Unit)?, nextEpisode: (() -> Unit)?,
                      setAutoSubtitles: (Boolean) -> Unit, importSubtitle: () -> Unit, close: () -> Unit) {
@@ -818,8 +800,7 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
             val bufferedSec = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0) / 1000
             val decoders = listOf(videoDecoder, audioDecoder).filter { it.isNotBlank() }
                 .joinToString(" / ").ifEmpty { "—" }
-            diag = "视频  $spec\n解码  $decoders\n画面  已渲染 $decoded 帧 · 掉帧 $dropped · 缓冲 $bufferedSec 秒\n线路  " +
-                (if (viaHelper) "Helper 缓存转发" else "直连 Emby")
+            diag = "视频  $spec\n解码  $decoders\n画面  已渲染 $decoded 帧 · 掉帧 $dropped · 缓冲 $bufferedSec 秒\n线路  直连 Emby"
             delay(1000)
         }
     }
@@ -931,7 +912,7 @@ private fun Controls(player: ExoPlayer, view: PlayerView?, source: Source, speed
                 Text(source.item.label, color = Color.White, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
                     fontSize = 23.sp, maxLines = 1)
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("${source.quality}   ·   " + (if (viaHelper) "直放 · Helper" else "直放") + "   ·   ", color = Color.White, fontSize = 15.sp)
+                    Text("${source.quality}   ·   直放   ·   ", color = Color.White, fontSize = 15.sp)
                     Text(speed, color = Mint, fontSize = 15.sp)
                 }
             }

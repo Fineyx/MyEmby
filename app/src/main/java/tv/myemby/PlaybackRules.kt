@@ -71,9 +71,9 @@ fun addRecent(list: List<String>, term: String, max: Int = 10): List<String> {
 
 fun bufferPlan(bitrate: Long): Pair<Int, Int> {
     val max = when {
-        bitrate >= 20_000_000L -> 30_000
-        bitrate >= 8_000_000L -> 45_000
-        else -> 60_000
+        bitrate >= 20_000_000L -> 24_000
+        bitrate >= 8_000_000L -> 30_000
+        else -> 40_000
     }
     return (max / 2) to max
 }

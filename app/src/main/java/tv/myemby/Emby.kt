@@ -24,29 +24,12 @@ fun serverRoot(input: String): String {
     return url.toString().trimEnd('/').removeSuffix("/emby") + "/emby"
 }
 
-fun helperRoot(input: String): String {
-    val url = runCatching { input.trim().toHttpUrl() }.getOrNull()
-    if (url == null || url.username.isNotEmpty() || url.password.isNotEmpty() ||
-        url.query != null || url.fragment != null) throw Problem("请输入 Helper 地址，例如 http://192.168.1.20:8099")
-    return url.toString().trimEnd('/')
-}
-
 private fun HttpUrl.below(base: HttpUrl) = scheme == base.scheme && host == base.host &&
     port == base.port && encodedPath.startsWith(base.encodedPath.trimEnd('/') + "/")
 
 internal fun sameOriginRedirect(origin: HttpUrl, current: HttpUrl, location: String?): HttpUrl? {
     val target = location?.let { runCatching { current.resolve(it) }.getOrNull() } ?: return null
     return target.takeIf { it.below(origin) }
-}
-
-internal fun helperStatus(data: JSONObject): String {
-    if (!data.optBoolean("ok")) throw Problem("Helper 状态异常")
-    if (!data.optBoolean("configured")) throw Problem("Helper 未配置 Emby 服务器，请编辑电脑上的 config.json")
-    return when (data.opt("server_match")) {
-        true -> "Helper 连接成功 · v${data.optString("version")}"
-        false -> throw Problem("Helper 配置的 Emby 服务器与当前账号不一致")
-        else -> throw Problem("Helper 未能核对 Emby 服务器，请检查 Helper 版本或代理配置")
-    }
 }
 
 fun JSONArray?.objects() = List(this?.length() ?: 0) { this!!.getJSONObject(it) }
@@ -98,31 +81,14 @@ internal fun itemTypes(category: String, favorites: Boolean) = when (category) {
 
 class Emby(val session: Session, device: String, val watch: WatchPreferences? = null,
            val decoders: DeviceDecoders? = null) {
-    @Volatile private var relay: HttpUrl? = null
-    var helper: String
-        get() = relay?.toString()?.trimEnd('/').orEmpty()
-        set(value) { relay = value.trimEnd('/').takeIf { it.isNotEmpty() }?.toHttpUrlOrNull() }
-    @Volatile var helperEnabled: Boolean = true
     val progress = ProgressSync { event, body ->
         request("/Sessions/Playing$event", body)
     }
     private val root = session.server
     private val origin = root.toHttpUrl()
     private val user = session.user
-    internal fun shouldAuthenticate(url: HttpUrl): Boolean {
-        if (!origin.isHttps) return false
-        val base = relay
-        if (base != null && url.below(base)) {
-            val endpoint = url.encodedPath.removePrefix(base.encodedPath.trimEnd('/') + "/")
-            if (endpoint == "stream" || endpoint == "proxy") {
-                val target = url.queryParameterValues("url").singleOrNull()?.toHttpUrlOrNull()
-                return target?.below(origin) == true
-            }
-            // A reverse proxy may host the Helper below the Emby root.
-            if (endpoint == "health" || base.below(origin)) return false
-        }
-        return url.below(origin)
-    }
+    private fun HttpUrl.belongsToServer() = scheme == origin.scheme && host == origin.host &&
+        port == origin.port && encodedPath.startsWith(origin.encodedPath.trimEnd('/') + "/")
 
     private val transport = OkHttpClient.Builder().followSslRedirects(false)
         .readTimeout(20, TimeUnit.SECONDS).build()
@@ -130,7 +96,7 @@ class Emby(val session: Session, device: String, val watch: WatchPreferences? = 
         .addNetworkInterceptor { chain ->
             val request = chain.request()
             val builder = request.newBuilder().removeHeader("X-Emby-Token").removeHeader("X-Emby-Authorization")
-            if (shouldAuthenticate(request.url)) {
+            if (request.url.belongsToServer()) {
                 builder.header("X-Emby-Authorization",
                     "MediaBrowser Client=\"MyEmby\", Device=\"Android TV\", DeviceId=\"$device\", Version=\"${BuildConfig.VERSION_NAME}\"")
                 if (session.token.isNotEmpty()) builder.header("X-Emby-Token", session.token)
@@ -238,38 +204,13 @@ class Emby(val session: Session, device: String, val watch: WatchPreferences? = 
             .ifEmpty { throw Problem("没有可直放的版本，请换一部影片") }
     }
 
-    private fun viaHelper(direct: String, endpoint: String): String {
-        val base = if (helperEnabled) helper else ""
-        if (base.isEmpty()) return direct
-        return (base.trimEnd('/') + "/" + endpoint).toHttpUrl().newBuilder()
-            .addQueryParameter("url", direct).build().toString()
-    }
-
-    fun stream(s: Source): String = viaHelper(
+    fun stream(s: Source): String =
         "$root/Videos/${s.item.id}/stream.${s.raw.getString("Container")}"
             .toHttpUrl().newBuilder().addQueryParameter("Static", "true").addQueryParameter("MediaSourceId", s.id)
-            .addQueryParameter("PlaySessionId", s.playId).build().toString(), "stream")
+            .addQueryParameter("PlaySessionId", s.playId).build().toString()
 
     fun subtitle(s: Source, index: Int, ext: String) =
-        viaHelper("$root/Videos/${s.item.id}/${s.id}/Subtitles/$index/Stream.$ext", "proxy")
-
-    suspend fun testHelper(input: String): String = withContext(Dispatchers.IO) {
-        val base = helperRoot(input)
-        // Even a probe under the Emby root must not use the authentication interceptor.
-        val client = transport.newBuilder().followRedirects(false).callTimeout(5, TimeUnit.SECONDS).build()
-        val url = (base + "/health").toHttpUrl().newBuilder()
-            .addQueryParameter("server", session.server).build()
-        try {
-            client.newCall(Request.Builder().url(url).build()).execute().use {
-                if (!it.isSuccessful) throw Problem("Helper 返回 HTTP ${it.code}")
-                val data = runCatching { JSONObject(it.body?.string().orEmpty()) }.getOrNull()
-                    ?: throw Problem("Helper 返回内容无法识别")
-                helperStatus(data)
-            }
-        } catch (e: Problem) { throw e }
-        catch (e: Exception) { throw Problem("无法连接 Helper，请确认电脑已启动服务且在同一局域网") }
-    }
-
+        "$root/Videos/${s.item.id}/${s.id}/Subtitles/$index/Stream.$ext"
 }
 
 fun Source.progress(ms: Long, paused: Boolean): JSONObject = JSONObject()
